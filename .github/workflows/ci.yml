@@ -125,10 +125,14 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "21"
+          # The pinned Ghidra's application.java.min (12.2: Java 25).
+          java-version: "25"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          # At or above the pinned Ghidra's application.gradle.min (12.2: 9.1).
+          gradle-version: "9.3.1"
 
       - name: Download pinned Ghidra
         run: |

@@ -5,7 +5,7 @@
 # See LICENSE.
 #
 cmake_minimum_required(VERSION 3.26)
-project(ghidrasql VERSION 0.0.8 LANGUAGES C CXX)
+project(ghidrasql VERSION 0.0.9 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -100,7 +100,7 @@ else()
     # Keep standalone builds on the tested API even when a newer libxsql ships.
     FetchContent_Declare(libxsql
         GIT_REPOSITORY https://github.com/0xeb/libxsql.git
-        GIT_TAG        v1.0.24
+        GIT_TAG        v1.0.27
         GIT_SHALLOW    TRUE
     )
     FetchContent_MakeAvailable(libxsql)
@@ -125,17 +125,14 @@ if(GHIDRASQL_WITH_MCP)
         set(FASTMCPP_ENABLE_SAMPLING_HTTP_HANDLERS OFF CACHE BOOL "" FORCE)
         set(FASTMCPP_FETCH_CURL OFF CACHE BOOL "" FORCE)
 
-        message(STATUS "ghidrasql: Fetching fastmcpp from GitHub (tracking main)...")
-        # Track the branch tip of fastmcpp — a FIRST-PARTY dependency we own and
-        # maintain — so every libxsql consumer (ghidrasql/idasql/r2sql/bnsql) builds
-        # against the latest fixes. (Only third-party deps like cpp-httplib are
-        # pinned to a fixed tag.) GIT_SHALLOW keeps the clone cheap;
-        # FETCHCONTENT_UPDATES_DISCONNECTED must stay OFF (the default) for the tip
-        # to actually refresh on reconfigure.
+        message(STATUS "ghidrasql: Fetching fastmcpp from GitHub (pinned)...")
+        # Pinned to the commit ghidrasql was last verified against, so a build is
+        # reproducible and a fastmcpp change reaches ghidrasql only through a
+        # deliberate bump, as libxsql is (its main once moved under the public
+        # builds and broke them). No GIT_SHALLOW: a shallow clone needs a branch or tag.
         FetchContent_Declare(fastmcpp
             GIT_REPOSITORY https://github.com/0xeb/fastmcpp.git
-            GIT_TAG        main
-            GIT_SHALLOW    TRUE
+            GIT_TAG        e0df8733aca06006e19517bee84ad2b002659c6d
         )
         FetchContent_MakeAvailable(fastmcpp)
     endif()

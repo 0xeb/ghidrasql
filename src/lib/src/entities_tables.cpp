@@ -5,6 +5,7 @@
 // See LICENSE.
 
 #include "internal/entities_detail.hpp"
+#include "internal/mutation_receipts.hpp"
 
 #include <xsql/json.hpp>
 #include <xsql/runtime_settings.hpp>
@@ -21,6 +22,7 @@
 #include <fstream>
 #include <functional>
 #include <initializer_list>
+#include <iomanip>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -720,6 +722,9 @@ inline void column_symbol(xsql::FunctionContext& ctx, int col, const model::Symb
         case 3: ctx.result_text(r.namespace_name); return;
         case 4: ctx.result_int(r.is_primary); return;
         case 5: ctx.result_int(r.is_external); return;
+        case 6: if (r.native_symbol_id) ctx.result_text(*r.native_symbol_id); else ctx.result_null(); return;
+        case 7: if (r.name_source) ctx.result_text(*r.name_source); else ctx.result_null(); return;
+        case 8: if (r.full_name) ctx.result_text(*r.full_name); else ctx.result_null(); return;
         default: ctx.result_null(); return;
     }
 }
@@ -729,6 +734,7 @@ inline std::optional<model::FunctionRow> find_function_row_by_address(
     std::int64_t func_addr) {
     model::FunctionRow row;
     if (!source->read_function_at(func_addr, row)) {
+        report_read_error_if_any(source, "funcs: failed to read function");
         return std::nullopt;
     }
     if (row.address != func_addr) {
@@ -771,6 +777,8 @@ inline void column_function(xsql::FunctionContext& ctx, int col, const model::Fu
         case 11: ctx.result_int(type_is_void_compat(function_return_type(r)) ? 1 : 0); return;
         case 12: ctx.result_int(type_is_int_compat(function_return_type(r)) ? 1 : 0); return;
         case 13: ctx.result_int(type_is_integral_compat(function_return_type(r)) ? 1 : 0); return;
+        case 14: if (r.no_return) ctx.result_int(*r.no_return); else ctx.result_null(); return;
+        case 15: if (r.signature_source) ctx.result_text(*r.signature_source); else ctx.result_null(); return;
         default: ctx.result_null(); return;
     }
 }
@@ -999,6 +1007,7 @@ inline xsql::CachedTableDef<model::FunctionRow> define_funcs(const std::shared_p
         .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::FunctionRow>& out) {
             if (!source->read_functions(out)) {
+                report_read_error_if_any(source, "funcs: failed to read functions");
                 out.clear();
             }
         })
@@ -1008,16 +1017,16 @@ inline xsql::CachedTableDef<model::FunctionRow> define_funcs(const std::shared_p
             [](const model::FunctionRow& r) { return r.name; },
             [source](model::FunctionRow& row, const char* name) {
                 const std::string next = name ? name : "";
-                if (row.name == next) {
-                    return true;
-                }
-                if (!source->rename_function(row.address, next)) {
+                if (!MutationReceiptSink::reserve(source.get(), next)) return false;
+                model::FunctionRenameResult renamed;
+                if (!source->rename_function_with_result(row.address, next, renamed)) {
                     report_write_error(
                         source,
                         "UPDATE funcs.name failed at " + addr_hex(row.address));
                     return false;
                 }
-                row.name = next;
+                if (!MutationReceiptSink::publish(source.get(), renamed)) return false;
+                row.name = renamed.canonical_name;
                 return true;
             })
         .column_int64("size", [](const model::FunctionRow& r) { return r.size; })
@@ -1062,6 +1071,12 @@ inline xsql::CachedTableDef<model::FunctionRow> define_funcs(const std::shared_p
         .column_int("return_is_integral", [](const model::FunctionRow& r) {
             return type_is_integral_compat(function_return_type(r)) ? 1 : 0;
         })
+        .column("no_return", xsql::ColumnType::Integer, [](xsql::FunctionContext& ctx, const model::FunctionRow& r) {
+            if (r.no_return) ctx.result_int(*r.no_return); else ctx.result_null();
+        })
+        .column("signature_source", xsql::ColumnType::Text, [](xsql::FunctionContext& ctx, const model::FunctionRow& r) {
+            if (r.signature_source) ctx.result_text(*r.signature_source); else ctx.result_null();
+        })
         // The row id is the address everywhere: full and index scans (rowid),
         // the addr filter and row_lookup. Negative at or above 2^63.
         .rowid([](const model::FunctionRow& r) { return r.address; })
@@ -1090,6 +1105,116 @@ inline xsql::CachedTableDef<model::FunctionRow> define_funcs(const std::shared_p
              xsql::required_gt("end_addr", "function end lower bound required")},
             1.0,
             1.0)
+        .build();
+}
+
+inline std::uint64_t function_scan_bits(std::int64_t address) {
+    return static_cast<std::uint64_t>(address);
+}
+class FunctionScanGenerator final : public xsql::Generator<model::FunctionRow> {
+    std::shared_ptr<Source> source_;
+    std::uint64_t next_, end_;
+    std::size_t remaining_, index_ = 0;
+    bool done_ = false;
+    std::vector<model::FunctionRow> page_;
+    model::FunctionRow current_;
+    std::optional<SourceFreshnessToken> token_;
+public:
+    FunctionScanGenerator(std::shared_ptr<Source> source, std::uint64_t start,
+                          std::uint64_t end, std::size_t limit)
+        : source_(std::move(source)), next_(start), end_(end), remaining_(limit) {
+        SourceFreshnessToken token;
+        if (source_->read_freshness_token(token)) token_ = token;
+        else if (!source_->last_error().empty()) {
+            xsql::set_vtab_error(source_->last_error()); done_ = true;
+        }
+    }
+    bool next() override {
+        if (!remaining_ || xsql::vtab_interrupted()) return false;
+        if (index_ == page_.size()) {
+            if (done_) return false;
+            page_.clear(); index_ = 0;
+            const auto limit = std::min<std::size_t>(remaining_, 128);
+            if (!source_->read_function_page(next_, end_, limit, page_)) {
+                xsql::set_vtab_error(source_->last_error().empty()
+                    ? "function_scan: source page failed" : source_->last_error());
+                done_ = true; return false;
+            }
+            SourceFreshnessToken after;
+            if (token_ && (!source_->read_freshness_token(after) || after != *token_)) {
+                xsql::set_vtab_error("source_context_changed: source changed during function_scan");
+                done_ = true; return false;
+            }
+            if (page_.size() > limit) {
+                xsql::set_vtab_error("function_scan: oversized source page"); done_ = true; return false;
+            }
+            std::optional<std::uint64_t> previous;
+            for (const auto& row : page_) {
+                const auto entry = function_scan_bits(row.address);
+                if (entry < next_ || entry > end_ || (previous && entry <= *previous)) {
+                    xsql::set_vtab_error("function_scan: invalid source entry order or bounds");
+                    done_ = true; return false;
+                }
+                previous = entry;
+            }
+            if (page_.empty()) { done_ = true; return false; }
+            const auto last = function_scan_bits(page_.back().address);
+            done_ = last == end_ || last == std::numeric_limits<std::uint64_t>::max();
+            if (!done_) next_ = last + 1;
+        }
+        current_ = std::move(page_[index_++]); --remaining_;
+        return true;
+    }
+    const model::FunctionRow& current() const override { return current_; }
+    std::int64_t rowid() const override { return current_.address; }
+};
+
+inline xsql::GeneratorTableDef<model::FunctionRow> define_function_scan(const std::shared_ptr<Source>& source) {
+    return xsql::generator_table<model::FunctionRow>("function_scan")
+        .estimate_rows([]() { return size_t(128); })
+        .generator([]() -> std::unique_ptr<xsql::Generator<model::FunctionRow>> {
+            xsql::set_vtab_error("function_scan requires _start, _end and _limit"); return nullptr;
+        })
+        .column_int64("addr", [](const model::FunctionRow& r) { return r.address; })
+        .column_text("address_key", [](const model::FunctionRow& r) {
+            std::ostringstream out; out << std::hex << std::setfill('0') << std::setw(16) << function_scan_bits(r.address);
+            return out.str();
+        })
+        .column_text("name", [](const model::FunctionRow& r) { return r.name; })
+        .column_int64("size", [](const model::FunctionRow& r) { return r.size; })
+        .column_int64("end_addr", [](const model::FunctionRow& r) { return r.end_ea; })
+        .column_int64("flags", [](const model::FunctionRow& r) { return r.flags; })
+        .column_text("namespace", [](const model::FunctionRow& r) { return r.namespace_name; })
+        .column_text("prototype", [](const model::FunctionRow& r) { return r.signature; })
+        .column("no_return", xsql::ColumnType::Integer, [](xsql::FunctionContext& ctx, const model::FunctionRow& r) {
+            if (r.no_return) ctx.result_int(*r.no_return); else ctx.result_null();
+        })
+        .column("signature_source", xsql::ColumnType::Text, [](xsql::FunctionContext& ctx, const model::FunctionRow& r) {
+            if (r.signature_source) ctx.result_text(*r.signature_source); else ctx.result_null();
+        })
+        .hidden_column_int64("_start").hidden_column_int64("_end").hidden_column_int64("_limit")
+        .constraint_filter({xsql::required_eq("_start", "function_scan requires _start"),
+                            xsql::required_eq("_end", "function_scan requires _end"),
+                            xsql::required_eq("_limit", "function_scan requires _limit")},
+            [source](const std::vector<xsql::GeneratorConstraintArg>& args)
+                -> std::unique_ptr<xsql::Generator<model::FunctionRow>> {
+                std::int64_t values[3]{};
+                for (const auto& arg : args) {
+                    auto value = xsql::exact_int64(arg.value);
+                    if (!value || arg.column_index < 10 || arg.column_index > 12) {
+                        xsql::set_vtab_error("function_scan inputs require int64"); return nullptr;
+                    }
+                    values[arg.column_index - 10] = *value;
+                }
+                if (!source->supports_function_scan()) {
+                    xsql::set_vtab_error("not_supported: source-bound function_scan unavailable"); return nullptr;
+                }
+                if (function_scan_bits(values[0]) > function_scan_bits(values[1]) || values[2] < 1 || values[2] > 4096) {
+                    xsql::set_vtab_error("function_scan requires unsigned start<=end and limit 1..4096"); return nullptr;
+                }
+                return std::make_unique<FunctionScanGenerator>(source, function_scan_bits(values[0]), function_scan_bits(values[1]), values[2]);
+            }, 1.0, 128.0)
+        .order_by_consumed("address_key")
         .build();
 }
 
@@ -1148,15 +1273,34 @@ inline bool block_bounds_args(int argc, xsql::FunctionArg* argv, const char* tab
     return true;
 }
 
+template<class Builder> auto with_address_space_columns(Builder builder) {
+    using S = model::AddressSpaceInfo;
+    auto text = [](auto member) { return [member](xsql::FunctionContext& ctx, const auto& row) {
+        if (row.address_space) ctx.result_text((*row.address_space).*member); else ctx.result_null();
+    }; };
+    auto integer = [](auto member) { return [member](xsql::FunctionContext& ctx, const auto& row) {
+        if (row.address_space) ctx.result_int64(static_cast<std::int64_t>((*row.address_space).*member)); else ctx.result_null();
+    }; };
+    return builder.column("space_name", xsql::ColumnType::Text, text(&S::name))
+        .column("space_kind", xsql::ColumnType::Text, text(&S::kind))
+        .column("address_size_bits", xsql::ColumnType::Integer, integer(&S::address_size_bits))
+        .column("addressable_unit_size_bytes", xsql::ColumnType::Integer, integer(&S::addressable_unit_size_bytes))
+        .column("space_min_offset", xsql::ColumnType::Integer, integer(&S::min_offset))
+        .column("space_max_offset", xsql::ColumnType::Integer, integer(&S::max_offset))
+        .column("is_overlay", xsql::ColumnType::Integer, integer(&S::is_overlay))
+        .column("physical_space_name", xsql::ColumnType::Text, [](xsql::FunctionContext& ctx, const auto& row) {
+            if (row.address_space && row.address_space->physical_space_name) ctx.result_text(*row.address_space->physical_space_name);
+            else ctx.result_null();
+        });
+}
+
 inline xsql::CachedTableDef<model::SegmentRow> define_segments(const std::shared_ptr<Source>& source) {
-    return xsql::cached_table<model::SegmentRow>("segments")
+    return with_address_space_columns(xsql::cached_table<model::SegmentRow>("segments")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::SegmentRow> rows;
-            return source->read_segments(rows) ? rows.size() : size_t(0);
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::SegmentRow>& out) {
             if (!source->read_segments(out)) {
+                report_read_error_if_any(source, "segments: read failed");
                 out.clear();
             }
         })
@@ -1223,7 +1367,9 @@ inline xsql::CachedTableDef<model::SegmentRow> define_segments(const std::shared
                 row.perm = new_perm;
                 return true;
             })
-        .column_int("bitness", [](const model::SegmentRow& r) { return r.bitness; })
+        .column("bitness", xsql::ColumnType::Integer, [](xsql::FunctionContext& ctx, const model::SegmentRow& r) {
+            if (r.bitness > 0) ctx.result_int(r.bitness); else ctx.result_null();
+        })
         .index_on("start_addr", [](const model::SegmentRow& r) { return r.start_ea; })
         .deletable([source](model::SegmentRow& row) -> bool {
             if (!source->remove_memory_block(row.start_ea)) {
@@ -1248,18 +1394,18 @@ inline xsql::CachedTableDef<model::SegmentRow> define_segments(const std::shared
             }
             return true;
         })
-        .build();
+        ).build();
 }
 
 inline xsql::CachedTableDef<model::MemoryBlockRow> define_memory_blocks(const std::shared_ptr<Source>& source) {
-    return xsql::cached_table<model::MemoryBlockRow>("memory_blocks")
+    return with_address_space_columns(xsql::cached_table<model::MemoryBlockRow>("memory_blocks")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::MemoryBlockRow> rows;
-            return source->read_memory_blocks(rows) ? rows.size() : size_t(0);
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::MemoryBlockRow>& out) {
             if (!source->read_memory_blocks(out)) {
+                if (!source->last_error().empty()) {
+                    report_read_error_if_any(source, "memory_blocks: read failed"); out.clear(); return;
+                }
                 out = derive_memory_block_rows(source);
             }
         })
@@ -1285,7 +1431,9 @@ inline xsql::CachedTableDef<model::MemoryBlockRow> define_memory_blocks(const st
         .column_text("name", [](const model::MemoryBlockRow& r) { return r.name; })
         .column_text("class", [](const model::MemoryBlockRow& r) { return r.block_class; })
         .column_int("perm", [](const model::MemoryBlockRow& r) { return r.perm; })
-        .column_int("bitness", [](const model::MemoryBlockRow& r) { return r.bitness; })
+        .column("bitness", xsql::ColumnType::Integer, [](xsql::FunctionContext& ctx, const model::MemoryBlockRow& r) {
+            if (r.bitness > 0) ctx.result_int(r.bitness); else ctx.result_null();
+        })
         .column_int64("size", [](const model::MemoryBlockRow& r) { return r.size; })
         .column_int("is_read", [](const model::MemoryBlockRow& r) { return r.is_read; })
         .column_int("is_write", [](const model::MemoryBlockRow& r) { return r.is_write; })
@@ -1314,7 +1462,7 @@ inline xsql::CachedTableDef<model::MemoryBlockRow> define_memory_blocks(const st
             }
             return true;
         })
-        .build();
+        ).build();
 }
 
 // Fold pushed-down addr constraints (EQ / GE / GT / LE / LT) into one
@@ -1365,7 +1513,7 @@ inline xsql::GeneratorTableDef<model::MemoryByteRow> define_memory_bytes(const s
     // reproduces the legacy initialized-only view. rowid == addr, which feeds
     // the row_lookup UPDATE path below.
     return xsql::generator_table<model::MemoryByteRow>("bytes")
-        .estimate_rows([source]() { return estimate_memory_byte_rows(source); })
+        .estimate_rows([]() { return size_t(10000); })
         .generator([source]() {
             return make_memory_bytes_generator(
                 source,
@@ -1876,10 +2024,7 @@ inline xsql::CachedTableDef<KeyedRow<model::SymbolRow>> define_names(
     const std::shared_ptr<QueryScopeState>& query_scope) {
     return xsql::cached_table<KeyedRow<model::SymbolRow>>("names")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::SymbolRow> rows;
-            return source->read_symbols(rows) ? rows.size() : size_t(0);
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source, query_scope](std::vector<KeyedRow<model::SymbolRow>>& out) {
             std::vector<model::SymbolRow> rows;
             if (!source->read_symbols(rows)) {
@@ -1912,6 +2057,15 @@ inline xsql::CachedTableDef<KeyedRow<model::SymbolRow>> define_names(
         .column_text("namespace", [](const model::SymbolRow& r) { return r.namespace_name; })
         .column_int("is_primary", [](const model::SymbolRow& r) { return r.is_primary; })
         .column_int("is_external", [](const model::SymbolRow& r) { return r.is_external; })
+        .column("native_symbol_id", xsql::ColumnType::Text, [](xsql::FunctionContext& ctx, const model::SymbolRow& r) {
+            if (r.native_symbol_id) ctx.result_text(*r.native_symbol_id); else ctx.result_null();
+        })
+        .column("name_source", xsql::ColumnType::Text, [](xsql::FunctionContext& ctx, const model::SymbolRow& r) {
+            if (r.name_source) ctx.result_text(*r.name_source); else ctx.result_null();
+        })
+        .column("full_name", xsql::ColumnType::Text, [](xsql::FunctionContext& ctx, const model::SymbolRow& r) {
+            if (r.full_name) ctx.result_text(*r.full_name); else ctx.result_null();
+        })
         .deletable([source](model::SymbolRow& row) {
             if (!names_row_is_addressable(row, "DELETE FROM")) {
                 return false;
@@ -1973,10 +2127,7 @@ inline xsql::CachedTableDef<KeyedRow<model::SymbolRow>> define_names(
 inline xsql::CachedTableDef<model::ImportRow> define_imports(const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::ImportRow>("imports")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::ImportRow> rows;
-            return source->read_imports(rows) ? rows.size() : size_t(0);
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::ImportRow>& out) {
             if (!source->read_imports(out)) {
                 out.clear();
@@ -2010,10 +2161,7 @@ inline xsql::CachedTableDef<model::ImportRow> define_imports(const std::shared_p
 inline xsql::CachedTableDef<model::ExportRow> define_exports(const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::ExportRow>("entries")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::ExportRow> rows;
-            return source->read_exports(rows) ? rows.size() : size_t(0);
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::ExportRow>& out) {
             if (!source->read_exports(out)) {
                 out.clear();
@@ -2047,10 +2195,7 @@ inline xsql::CachedTableDef<model::ExportRow> define_exports(const std::shared_p
 inline xsql::CachedTableDef<model::StringRow> define_strings(const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::StringRow>("strings")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::StringRow> rows;
-            return source->read_strings(rows) ? rows.size() : size_t(0);
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::StringRow>& out) {
             if (!source->read_strings(out)) {
                 out.clear();
@@ -2359,10 +2504,7 @@ inline xsql::CachedTableDef<model::CallEdgeRow> define_call_edges(const std::sha
 inline xsql::CachedTableDef<model::FunctionCallRow> define_function_calls(const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::FunctionCallRow>("function_calls")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::FunctionCallRow> rows;
-            return source->read_function_calls(rows) ? rows.size() : size_t(0);
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::FunctionCallRow>& out) {
             if (!source->read_function_calls(out)) {
                 out.clear();
@@ -2381,17 +2523,7 @@ inline xsql::CachedTableDef<model::FunctionCallRow> define_function_calls(const 
 inline xsql::CachedTableDef<model::BlockRow> define_blocks(const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::BlockRow>("blocks")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::BlockRow> rows;
-            if (source->read_blocks(rows)) {
-                return rows.size();
-            }
-            std::vector<model::FunctionRow> funcs;
-            if (source->read_functions(funcs)) {
-                return funcs.size();
-            }
-            return size_t(0);
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::BlockRow>& out) {
             if (!source->read_blocks(out)) {
                 out = derive_block_rows(source);
@@ -2413,17 +2545,7 @@ inline xsql::CachedTableDef<model::BlockRow> define_blocks(const std::shared_ptr
 inline xsql::CachedTableDef<model::CfgEdgeRow> define_cfg_edges(const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::CfgEdgeRow>("cfg_edges")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::CfgEdgeRow> rows;
-            if (source->read_cfg_edges(rows)) {
-                return rows.size();
-            }
-            std::vector<model::BlockRow> blocks;
-            if (source->read_blocks(blocks)) {
-                return std::max<size_t>(blocks.size() * 2, 1);
-            }
-            return size_t(0);
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::CfgEdgeRow>& out) {
             if (!source->read_cfg_edges(out)) {
                 out = derive_cfg_edge_rows(source);
@@ -2483,10 +2605,7 @@ inline xsql::CachedTableDef<model::SwitchTableRow> define_switch_tables(const st
 inline xsql::CachedTableDef<model::DominatorRow> define_dominators(const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::DominatorRow>("dominators")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::FunctionRow> fns;
-            return source->read_functions(fns) ? fns.size() * 3 : size_t(100);
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::DominatorRow>& out) {
             out = derive_dominator_rows(source);
         })
@@ -2513,10 +2632,7 @@ inline xsql::CachedTableDef<model::DominatorRow> define_dominators(const std::sh
 inline xsql::CachedTableDef<model::PostDominatorRow> define_post_dominators(const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::PostDominatorRow>("post_dominators")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::FunctionRow> fns;
-            return source->read_functions(fns) ? fns.size() * 3 : size_t(100);
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::PostDominatorRow>& out) {
             out = derive_post_dominator_rows(source);
         })
@@ -2787,13 +2903,7 @@ inline xsql::CachedTableDef<model::InstructionOperandRow> define_instruction_ope
         const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::InstructionOperandRow>("instruction_operands")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::InstructionOperandRow> rows;
-            if (source->read_instruction_operands(rows)) {
-                return rows.size();
-            }
-            return size_t(0);
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::InstructionOperandRow>& out) {
             build_instruction_operands_with_func_addr(source, out);
         })
@@ -3155,10 +3265,7 @@ inline xsql::CachedTableDef<KeyedRow<model::FunctionLocalRow>> define_function_l
     // Same O(1) per-function decompilation pattern as define_decomp_lvars.
     return xsql::cached_table<KeyedRow<model::FunctionLocalRow>>("function_locals")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::FunctionRow> fns;
-            return source->read_functions(fns) ? fns.size() * 3 : size_t(100);
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source, query_scope](std::vector<KeyedRow<model::FunctionLocalRow>>& out) {
             auto indexed = derive_indexed_function_local_rows(source);
             out = keyed_rows_of(indexed);
@@ -3241,10 +3348,7 @@ inline xsql::CachedTableDef<KeyedRow<model::FunctionLocalRow>> define_function_l
 inline xsql::CachedTableDef<model::StackVarRow> define_stack_vars(const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::StackVarRow>("stack_vars")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::FunctionRow> fns;
-            return source->read_functions(fns) ? fns.size() * 3 : size_t(100);
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::StackVarRow>& out) {
             out = derive_stack_var_rows(source);
         })
@@ -3377,10 +3481,7 @@ public:
 
 inline xsql::GeneratorTableDef<model::PcodeOpRow> define_pcode_ops(const std::shared_ptr<Source>& source) {
     return xsql::generator_table<model::PcodeOpRow>("pcode_ops")
-        .estimate_rows([source]() {
-            std::vector<model::FunctionRow> fns;
-            return source->read_functions(fns) ? fns.size() * 40 : size_t(200);
-        })
+        .estimate_rows([]() { return size_t(10000); })
         // Unconstrained full scan: every function at the default rung (high).
         .generator([source]() -> std::unique_ptr<xsql::Generator<model::PcodeOpRow>> {
             return std::make_unique<PcodeOpsGenerator>(source, PcodeArgs{});
@@ -3420,10 +3521,7 @@ inline xsql::GeneratorTableDef<model::PcodeOpRow> define_pcode_ops(const std::sh
 
 inline xsql::GeneratorTableDef<model::PcodeVarnodeRow> define_pcode_varnodes(const std::shared_ptr<Source>& source) {
     return xsql::generator_table<model::PcodeVarnodeRow>("pcode_varnodes")
-        .estimate_rows([source]() {
-            std::vector<model::FunctionRow> fns;
-            return source->read_functions(fns) ? fns.size() * 100 : size_t(500);
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .generator([source]() -> std::unique_ptr<xsql::Generator<model::PcodeVarnodeRow>> {
             return std::make_unique<PcodeVarnodesGenerator>(source, PcodeArgs{});
         })
@@ -3452,10 +3550,7 @@ inline xsql::GeneratorTableDef<model::PcodeVarnodeRow> define_pcode_varnodes(con
 inline xsql::CachedTableDef<model::RegisterVarRow> define_register_vars(const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::RegisterVarRow>("register_vars")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::FunctionRow> fns;
-            return source->read_functions(fns) ? fns.size() * 3 : size_t(100);
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::RegisterVarRow>& out) {
             out = derive_register_var_rows(source);
         })
@@ -3473,10 +3568,7 @@ inline xsql::CachedTableDef<model::RegisterVarRow> define_register_vars(const st
 inline xsql::CachedTableDef<model::FunctionChunkRow> define_function_chunks(const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::FunctionChunkRow>("function_chunks")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::FunctionRow> fns;
-            return source->read_functions(fns) ? fns.size() : size_t(100);
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::FunctionChunkRow>& out) {
             out = derive_function_chunk_rows(source);
         })
@@ -3737,13 +3829,7 @@ inline xsql::CachedTableDef<model::EquateRow> define_equates(const std::shared_p
 inline xsql::CachedTableDef<model::TypeRow> define_types(const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::TypeRow>("types")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::TypeRow> rows;
-            if (source->read_types(rows)) {
-                return rows.size();
-            }
-            return derive_type_rows(source).size();
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::TypeRow>& out) {
             if (!source->read_types(out)) {
                 out = derive_type_rows(source);
@@ -3823,13 +3909,7 @@ inline xsql::CachedTableDef<model::TypeRow> define_types(const std::shared_ptr<S
 inline xsql::CachedTableDef<model::TypeMemberRow> define_type_members(const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::TypeMemberRow>("type_members")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::TypeMemberRow> rows;
-            if (source->read_type_members(rows)) {
-                return rows.size();
-            }
-            return derive_type_member_rows(source).size();
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::TypeMemberRow>& out) {
             if (!source->read_type_members(out)) {
                 out = derive_type_member_rows(source);
@@ -3909,13 +3989,7 @@ inline xsql::CachedTableDef<model::TypeMemberRow> define_type_members(const std:
 inline xsql::CachedTableDef<model::TypeEnumRow> define_type_enums(const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::TypeEnumRow>("type_enums")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::TypeEnumRow> rows;
-            if (source->read_type_enums(rows)) {
-                return rows.size();
-            }
-            return derive_type_enum_rows(source).size();
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::TypeEnumRow>& out) {
             if (!source->read_type_enums(out)) {
                 out = derive_type_enum_rows(source);
@@ -3959,13 +4033,7 @@ inline xsql::CachedTableDef<model::TypeEnumRow> define_type_enums(const std::sha
 inline xsql::CachedTableDef<model::TypeEnumMemberRow> define_type_enum_members(const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::TypeEnumMemberRow>("type_enum_members")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::TypeEnumMemberRow> rows;
-            if (source->read_type_enum_members(rows)) {
-                return rows.size();
-            }
-            return derive_type_enum_member_rows(source).size();
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::TypeEnumMemberRow>& out) {
             if (!source->read_type_enum_members(out)) {
                 out = derive_type_enum_member_rows(source);
@@ -4041,13 +4109,7 @@ inline xsql::CachedTableDef<model::TypeEnumMemberRow> define_type_enum_members(c
 inline xsql::CachedTableDef<model::TypeUnionRow> define_type_unions(const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::TypeUnionRow>("type_unions")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::TypeUnionRow> rows;
-            if (source->read_type_unions(rows)) {
-                return rows.size();
-            }
-            return derive_type_union_rows(source).size();
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::TypeUnionRow>& out) {
             if (!source->read_type_unions(out)) {
                 out = derive_type_union_rows(source);
@@ -4090,13 +4152,7 @@ inline xsql::CachedTableDef<model::TypeUnionRow> define_type_unions(const std::s
 inline xsql::CachedTableDef<model::TypeAliasRow> define_type_aliases(const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::TypeAliasRow>("type_aliases")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::TypeAliasRow> rows;
-            if (source->read_type_aliases(rows)) {
-                return rows.size();
-            }
-            return derive_type_alias_rows(source).size();
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::TypeAliasRow>& out) {
             if (!source->read_type_aliases(out)) {
                 out = derive_type_alias_rows(source);
@@ -4154,13 +4210,7 @@ inline xsql::CachedTableDef<model::TypeAliasRow> define_type_aliases(const std::
 inline xsql::CachedTableDef<model::SignatureRow> define_signatures(const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::SignatureRow>("signatures")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::SignatureRow> rows;
-            if (source->read_signatures(rows)) {
-                return rows.size();
-            }
-            return derive_signature_rows(source).size();
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::SignatureRow>& out) {
             if (!source->read_signatures(out)) {
                 out = derive_signature_rows(source);
@@ -4305,10 +4355,7 @@ inline xsql::CachedTableDef<model::FunctionParamRow> define_function_params(cons
 inline xsql::CachedTableDef<model::FunctionFrameRow> define_function_frames(const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::FunctionFrameRow>("function_frames")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::FunctionRow> fns;
-            return source->read_functions(fns) ? fns.size() : size_t(100);
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::FunctionFrameRow>& out) {
             out = derive_function_frame_rows(source);
         })
@@ -4468,10 +4515,7 @@ inline xsql::CachedTableDef<model::XrefIndexRow> define_xref_index(const std::sh
 inline xsql::CachedTableDef<model::FunctionMetricRow> define_function_metrics(const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::FunctionMetricRow>("function_metrics")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::FunctionRow> fns;
-            return source->read_functions(fns) ? fns.size() : size_t(100);
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::FunctionMetricRow>& out) {
             out = derive_function_metric_rows(source);
         })
@@ -4493,12 +4537,7 @@ inline xsql::CachedTableDef<model::FunctionMetricRow> define_function_metrics(co
 inline xsql::CachedTableDef<model::PseudocodeRow> define_pseudocode(const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::PseudocodeRow>("pseudocode")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            // Cheap estimate: one pseudocode row per function.
-            // Do NOT call read_pseudocode() — it triggers full decompilation.
-            std::vector<model::FunctionRow> funcs;
-            return source->read_functions(funcs) ? funcs.size() : size_t(100);
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::PseudocodeRow>& out) {
             out = derive_pseudocode_rows(source);
         })
@@ -4544,10 +4583,7 @@ inline xsql::CachedTableDef<KeyedRow<model::DecompLvarRow>> define_decomp_lvars(
 
     return xsql::cached_table<KeyedRow<model::DecompLvarRow>>("decomp_lvars")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::FunctionRow> funcs;
-            return source->read_functions(funcs) ? std::max<size_t>(funcs.size() * 2, 1) : size_t(100);
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source, query_scope](std::vector<KeyedRow<model::DecompLvarRow>>& out) {
             auto indexed = derive_indexed_decomp_lvar_rows(source);
             out = keyed_rows_of(indexed);
@@ -4649,12 +4685,7 @@ inline xsql::CachedTableDef<KeyedRow<model::DecompCommentRow>> define_decomp_com
     const std::shared_ptr<QueryScopeState>& query_scope) {
     return xsql::cached_table<KeyedRow<model::DecompCommentRow>>("decomp_comments")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            // Cheap estimate based on function count.
-            // Do NOT call read_decomp_comments() — it may trigger expensive bulk reads.
-            std::vector<model::FunctionRow> funcs;
-            return source->read_functions(funcs) ? funcs.size() : size_t(100);
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source, query_scope](std::vector<KeyedRow<model::DecompCommentRow>>& out) {
             auto indexed = key_decomp_comment_rows(source, derive_decomp_comment_rows(source));
             out = keyed_rows_of(indexed);
@@ -4769,10 +4800,7 @@ inline xsql::CachedTableDef<KeyedRow<model::DecompCommentRow>> define_decomp_com
 inline xsql::CachedTableDef<model::DecompTokenRow> define_decomp_tokens(const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::DecompTokenRow>("decomp_tokens")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::FunctionRow> funcs;
-            return source->read_functions(funcs) ? std::max<size_t>(funcs.size() * 8, 8) : size_t(100);
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::DecompTokenRow>& out) {
             out = derive_decomp_token_rows(source);
         })
@@ -4796,13 +4824,7 @@ inline xsql::CachedTableDef<model::DecompTokenRow> define_decomp_tokens(const st
 inline xsql::CachedTableDef<model::CapabilityRow> define_sql_capabilities(const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::CapabilityRow>("sql_capabilities")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::CapabilityRow> rows;
-            if (source->read_capabilities(rows) && !rows.empty()) {
-                return rows.size();
-            }
-            return size_t(0);
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::CapabilityRow>& out) {
             out.clear();
             source->read_capabilities(out);
@@ -4862,11 +4884,7 @@ inline xsql::CachedTableDef<model::CapabilityRow> define_sql_capabilities(const 
 inline xsql::CachedTableDef<model::ParityFindingRow> define_parity_findings(const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::ParityFindingRow>("parity_findings")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::ParityFindingRow> source_rows;
-            source->read_parity_findings(source_rows);
-            return source_rows.size();
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::ParityFindingRow>& out) {
             out.clear();
             source->read_parity_findings(out);
@@ -4885,11 +4903,7 @@ inline xsql::CachedTableDef<model::ParityFindingRow> define_parity_findings(cons
 inline xsql::CachedTableDef<model::PerfBenchmarkRow> define_perf_benchmarks(const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::PerfBenchmarkRow>("perf_benchmarks")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::PerfBenchmarkRow> source_rows;
-            source->read_perf_benchmarks(source_rows);
-            return source_rows.size();
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::PerfBenchmarkRow>& out) {
             out.clear();
             source->read_perf_benchmarks(out);
@@ -4953,11 +4967,7 @@ inline xsql::CachedTableDef<model::PerfBenchmarkRow> define_perf_benchmarks(cons
 inline xsql::CachedTableDef<model::LiveMetaRow> define_live_meta(const std::shared_ptr<Source>& source) {
     return xsql::cached_table<model::LiveMetaRow>("live_meta")
         .no_shared_cache()
-        .estimate_rows([source]() {
-            std::vector<model::LiveMetaRow> rows;
-            source->read_live_meta(rows);
-            return rows.size();
-        })
+        .estimate_rows([]() { return size_t(10000); })
         .cache_builder([source](std::vector<model::LiveMetaRow>& out) {
             out.clear();
             source->read_live_meta(out);
@@ -5376,6 +5386,7 @@ inline xsql::CachedTableDef<model::BinaryFactRow> define_binary(const std::share
             out.clear();
             model::ProgramInfoRow info;
             if (!source->read_program_info(info)) {
+                report_read_error_if_any(source, "binary: failed to read program metadata");
                 return;
             }
 
@@ -5534,6 +5545,7 @@ struct TableRegistry::Impl {
         , project_files(define_project_files(source))
         , project_programs(define_project_programs(source))
         , funcs(define_funcs(source))
+        , function_scan(define_function_scan(source))
         , leaf_funcs(define_leaf_funcs(source))
         , segments(define_segments(source))
         , memory_blocks(define_memory_blocks(source))
@@ -5605,6 +5617,7 @@ struct TableRegistry::Impl {
         register_cached(db, "project_files", &project_files);
         register_cached(db, "project_programs", &project_programs);
         register_cached(db, "funcs", &funcs);
+        register_generator(db, "function_scan", &function_scan);
         register_cached(db, "leaf_funcs", &leaf_funcs);
         register_cached(db, "segments", &segments);
         register_cached(db, "memory_blocks", &memory_blocks);
@@ -5746,6 +5759,7 @@ struct TableRegistry::Impl {
 
     bool invalidate_table(const std::string& name) const {
         query_scope->reset_for_table(name);
+        if (name == "function_scan") return true; // Cursor-owned, no retained cache.
         if (name == "funcs") {
             funcs.invalidate_cache();
             return true;
@@ -6064,6 +6078,7 @@ public:
     xsql::CachedTableDef<model::ProjectFileRow> project_files;
     xsql::CachedTableDef<model::ProjectFileRow> project_programs;
     xsql::CachedTableDef<model::FunctionRow> funcs;
+    xsql::GeneratorTableDef<model::FunctionRow> function_scan;
     xsql::CachedTableDef<model::FunctionRow> leaf_funcs;
     xsql::CachedTableDef<model::SegmentRow> segments;
     xsql::CachedTableDef<model::MemoryBlockRow> memory_blocks;

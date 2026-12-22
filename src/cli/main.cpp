@@ -4,6 +4,7 @@
 // This file is licensed under the Human-Origin Source License v1.0.
 // See LICENSE.
 
+#include <ghidrasql/deep_link.hpp>
 #include <ghidrasql/ghidrasql.hpp>
 #include <ghidrasql/source.hpp>
 
@@ -15,14 +16,24 @@
 
 #include <xsql/script.hpp>
 #include <xsql/query_script.hpp>
+#if __has_include(<xsql/thinclient/url_host.hpp>)
+#include <xsql/thinclient/url_host.hpp>
+#else
 #include <xsql/thinclient/clipboard.hpp>
+#endif
 #ifdef GHIDRASQL_HAS_LIBGHIDRA
 #include <libghidra/headless.hpp>
+#include <libghidra/gui.hpp>
 #include <libghidra/http.hpp>
 #endif
 
 #ifdef _WIN32
 #include <io.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shellapi.h>
 #define STDIN_IS_TTY() (_isatty(_fileno(stdin)))
 #else
 #include <unistd.h>
@@ -31,6 +42,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cctype>
 #include <cerrno>
@@ -50,6 +62,18 @@
 #include <vector>
 
 namespace {
+
+#ifdef _WIN32
+std::string gui_utf8(const wchar_t* value) {
+    const int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value, -1, nullptr, 0, nullptr, nullptr);
+    if (length <= 0) throw std::runtime_error("Cannot decode GUI launch arguments as UTF-8");
+    std::string result(static_cast<size_t>(length), '\0');
+    WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value, -1, result.data(), length, nullptr, nullptr);
+    result.pop_back();
+    return result;
+}
+
+#endif
 
 std::atomic<bool> g_stop{false};
 
@@ -133,6 +157,9 @@ struct Args {
 
     // Connection (pick one)
     std::string url;       // --url <url>   → connect mode
+    bool gui = false;
+    bool headless_passthrough = false;
+    bool auto_save_explicit = false;
     std::string ghidra;    // --ghidra <path> → headless mode
 
     // Program/project (shared)
@@ -145,6 +172,7 @@ struct Args {
     std::string project_name;
     bool analyze = true;        // default: analyze in headless
     bool analyze_explicit = false;
+    bool analyzers_explicit = false;
     bool load_libraries = false; // default: imports skip external system libraries
     // Analyzer toggles forced off/on for every --binary import, before analysis runs.
     std::vector<std::string> analyzers_off;
@@ -174,12 +202,27 @@ struct Args {
 
     std::string format;
 
+    // Optional durable auxiliary state store (overrides GHIDRASQL_STATE_*)
+    std::string state_dir;
+    std::int64_t state_max_bytes = 0;
+
     // Pass-through args for analyzeHeadless (everything after '--')
     std::vector<std::string> extra_headless_args;
 
     bool help = false;
     bool version = false;
 };
+
+ghidrasql::QueryEngineOptions make_engine_options(const Args& args) {
+    ghidrasql::QueryEngineOptions opts;
+    if (!args.state_dir.empty()) {
+        opts.state_store.directory = std::filesystem::path(
+            std::u8string(args.state_dir.begin(), args.state_dir.end()));
+    }
+    opts.state_store.max_bytes = args.state_max_bytes;
+    opts.state_store.read_only = args.readonly;
+    return opts;
+}
 
 std::string to_lower(std::string value) {
     std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
@@ -252,7 +295,8 @@ void print_help() {
         << "  ghidrasql --url http://127.0.0.1:18080 -i\n"
         << "  ghidrasql --ghidra <path> --binary target.exe --project ./proj --project-name demo --http\n\n"
         << "Connection (pick one):\n"
-        << "  --ghidra <path>            Ghidra distribution path (headless mode)\n"
+        << "  --gui                      Open an existing project/program in Ghidra GUI; keep it running\n"
+        << "  --ghidra <path>            Ghidra distribution path (headless or --gui)\n"
         << "                             Falls back to GHIDRA_INSTALL_DIR env var\n"
         << "  --url <url>                Connect to running LibGhidraHost\n\n"
         << "Actions:\n"
@@ -291,6 +335,16 @@ void print_help() {
         << "                             import (ordinal->name resolution). Off by default;\n"
         << "                             slower, and pulls kernel32/CRT into the project.\n"
         << "  --readonly                 Read-only session\n\n"
+        << "Auxiliary state store (optional durable sidecar state.sqlite):\n"
+        << "  --state-dir <path>         Owner-only directory for state.sqlite (env: GHIDRASQL_STATE_DIR)\n"
+        << "  --state-max-bytes <n>      Store quota in bytes, 65536..64GiB (env: GHIDRASQL_STATE_MAX_BYTES)\n\n"
+        << "GUI discovery & deep links (ghidrasql://):\n"
+        << "  ghidrasql instances [--format json]\n"
+        << "                             List live Ghidra GUI LibGhidraHost instances\n"
+        << "  ghidrasql link register|unregister|status\n"
+        << "                             Manage per-user OS handler for ghidrasql:// links\n"
+        << "  ghidrasql link open [--pid <n>] [--url <url>] [--no-launch] -- '<uri>'\n"
+        << "                             Navigate a running Ghidra GUI (or launch --gui) to a link\n\n"
         << "Server/network:\n"
         << "  --port <n>                 HTTP port (default: 8081)\n"
         << "  --bind <addr>              Bind address (default: 127.0.0.1)\n"
@@ -303,7 +357,7 @@ void print_help() {
         << "                             a mutation; same effect as save_database().\n"
         << "  --max-runtime <sec>        Host lifetime bound (0=disable; default: 0 for\n"
         << "                             --http serve mode, 600 for one-shot/-q/-f/-i)\n"
-        << "  --rpc-port <n>             LibGhidraHost RPC port (headless only). Default is an\n"
+        << "  --rpc-port <n>             LibGhidraHost RPC port (headless or --gui). Default is an\n"
         << "                             auto-assigned (ephemeral) port, so several ghidrasql\n"
         << "                             instances never collide on the internal RPC port. Pass\n"
         << "                             a value to pin it (18080 is the conventional port a\n"
@@ -402,6 +456,7 @@ bool parse_args(int argc, char** argv, Args& args) {
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--") {
+            args.headless_passthrough = true;
             // Everything after '--' is passed verbatim to analyzeHeadless.
             for (int j = i + 1; j < argc; ++j)
                 args.extra_headless_args.emplace_back(argv[j]);
@@ -462,7 +517,7 @@ bool parse_args(int argc, char** argv, Args& args) {
                 std::cerr << "missing value for --rpc-port\n";
                 return false;
             }
-            if (!parse_port_string(argv[i], args.rpc_port)) {
+            if (!parse_port_string(argv[i], args.rpc_port, /*allow_zero=*/true)) {
                 std::cerr << "invalid --rpc-port value: " << argv[i] << "\n";
                 return false;
             }
@@ -489,6 +544,8 @@ bool parse_args(int argc, char** argv, Args& args) {
                 return false;
             }
             args.auth_token = argv[i];
+        } else if (arg == "--gui") {
+            args.gui = true;
         } else if (arg == "--ghidra") {
             if (++i >= argc) {
                 std::cerr << "missing value for --ghidra\n";
@@ -534,6 +591,7 @@ bool parse_args(int argc, char** argv, Args& args) {
             args.analyze = false;
             args.analyze_explicit = true;
         } else if (arg == "--analyzers-off" || arg == "--analyzers-on") {
+            args.analyzers_explicit = true;
             if (i + 1 >= argc) {
                 std::cerr << arg << " requires a comma-separated pattern list\n";
                 return false;
@@ -558,6 +616,7 @@ bool parse_args(int argc, char** argv, Args& args) {
         } else if (arg == "--keep-host") {
             args.keep_host = true;
         } else if (arg == "--auto-save") {
+            args.auto_save_explicit = true;
             if (++i >= argc) {
                 std::cerr << "missing value for --auto-save\n";
                 return false;
@@ -589,6 +648,27 @@ bool parse_args(int argc, char** argv, Args& args) {
                           << " (expected table|json)\n";
                 return false;
             }
+        } else if (arg == "--state-dir") {
+            if (++i >= argc) {
+                std::cerr << "missing value for --state-dir\n";
+                return false;
+            }
+            args.state_dir = argv[i];
+        } else if (arg == "--state-max-bytes") {
+            if (++i >= argc) {
+                std::cerr << "missing value for --state-max-bytes\n";
+                return false;
+            }
+            std::int64_t val = 0;
+            std::string raw = argv[i];
+            auto res = std::from_chars(raw.data(), raw.data() + raw.size(), val);
+            if (res.ec != std::errc() || res.ptr != raw.data() + raw.size() ||
+                val < ghidrasql::kStateStoreMinBytes || val > ghidrasql::kStateStoreDefaultMaxBytes) {
+                std::cerr << "invalid --state-max-bytes value: " << argv[i]
+                          << " (expected 65536..64GiB)\n";
+                return false;
+            }
+            args.state_max_bytes = val;
         } else {
             // Check if this is a removed flag with a helpful replacement message
             for (const auto& removed : kRemovedFlags) {
@@ -805,8 +885,11 @@ std::string join_lines(const std::vector<std::string>& lines) {
     return out.str();
 }
 
-int run_script(ghidrasql::QueryEngine& engine, const std::string& path, const std::string& format = "") {
-    std::ifstream file(path);
+int run_script(ghidrasql::QueryEngine& engine, const std::string& path, const std::string& format = "", bool utf8_path = false) {
+    const auto file_path = utf8_path
+        ? std::filesystem::path(std::u8string(path.begin(), path.end()))
+        : std::filesystem::path(path);
+    std::ifstream file(file_path);
     if (!file.is_open()) {
         std::cerr << "cannot open script: " << path << "\n";
         return 1;
@@ -842,6 +925,16 @@ int print_project_programs(ghidrasql::QueryEngine& engine, const std::string& fo
     return result.success ? 0 : 1;
 }
 
+ghidrasql::HttpServer::ProjectControlFns active_source_reads(
+    ghidrasql::QueryEngine& engine, std::mutex& session_mu) {
+    ghidrasql::HttpServer::ProjectControlFns reads;
+    reads.active_program = [engine_ptr=&engine, mutex_ptr=&session_mu]() {
+        std::lock_guard<std::mutex> lock(*mutex_ptr);
+        return engine_ptr->active_source_json();
+    };
+    return reads;
+}
+
 int run_repl(
     ghidrasql::QueryEngine& engine,
     std::shared_ptr<ghidrasql::Source> source,
@@ -874,7 +967,7 @@ int run_repl(
                 std::lock_guard<std::mutex> lock(session_mu);
                 return engine.refresh();
             },
-            {},
+            active_source_reads(engine, session_mu),
             [source]() {
                 if (!source->request_cancel()) {
                     throw std::runtime_error(
@@ -1264,7 +1357,7 @@ int run_headless_live_query_local(const Args& args) {
     }
 
     int exit_code = 0;
-    ghidrasql::QueryEngine engine(source);
+    ghidrasql::QueryEngine engine(source, make_engine_options(args));
     if (reanalyze_requested(args) && !run_full_analysis_and_wait(engine)) {
         headless->close(shutdown_policy_from_string(args.shutdown));
         return 1;
@@ -1285,6 +1378,9 @@ int run_headless_live_query_local(const Args& args) {
         http_options.port = 0;
         http_options.bind_address = args.bind;
         http_options.auth_token = args.auth_token;
+    http_options.query_capabilities = engine.query_capabilities();
+    http_options.bound_parameters = true;
+    http_options.expected_source = true;
         exit_code = run_repl(engine, source, http, http_options, args.format);
     }
 
@@ -1373,7 +1469,7 @@ int run_headless_live_server(const Args& args) {
         return 1;
     }
 
-    ghidrasql::QueryEngine engine(source);
+    ghidrasql::QueryEngine engine(source, make_engine_options(args));
     if (reanalyze_requested(args) && !run_full_analysis_and_wait(engine)) {
         headless->close(shutdown_policy_from_string(args.shutdown));
         return 1;
@@ -1390,6 +1486,9 @@ int run_headless_live_server(const Args& args) {
     http_options.port = args.port;
     http_options.bind_address = args.bind;
     http_options.auth_token = args.auth_token;
+    http_options.query_capabilities = engine.query_capabilities();
+    http_options.bound_parameters = true;
+    http_options.expected_source = true;
 
     auto list_programs_json = [&]() -> std::string {
         std::lock_guard<std::mutex> lock(session_mu);
@@ -1415,21 +1514,7 @@ int run_headless_live_server(const Args& args) {
 
     auto active_program_json = [&]() -> std::string {
         std::lock_guard<std::mutex> lock(session_mu);
-        auto rev = (*headless)->GetRevision();
-        if (!rev.ok()) {
-            return json_error("GetRevision failed: " + rev.status.message);
-        }
-        const bool active = rev.value->program_id != 0;
-        return xsql::json{
-            {"success", true},
-            {"active", active},
-            {"program_path", active ? rev.value->program_path : session.active_program_path},
-            {"program_id", rev.value->program_id},
-            {"modification_number", rev.value->modification_number},
-            {"file_id", rev.value->file_id},
-            {"file_version", rev.value->file_version},
-            {"file_last_modified_time", rev.value->file_last_modified_time},
-        }.dump();
+        return engine.active_source_json();
     };
 
     auto import_program_json = [&](const std::string& body) -> std::string {
@@ -1727,12 +1812,234 @@ int run_headless_live_server(const Args& args) {
 
 }  // namespace
 
+namespace {
+
+std::filesystem::path resolve_self_executable_path(const char* argv0) {
+#ifdef _WIN32
+    wchar_t buf[32768];
+    DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
+    if (len > 0 && len < std::size(buf)) {
+        return std::filesystem::path(buf, buf + len);
+    }
+#elif defined(__linux__)
+    std::error_code ec;
+    auto p = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (!ec && !p.empty()) return p;
+#endif
+    if (argv0 && *argv0) {
+        std::error_code ec;
+        auto p = std::filesystem::absolute(std::filesystem::path(argv0), ec);
+        if (!ec) return p;
+    }
+    return {};
+}
+
+int run_instances_subcommand(int argc, char** argv) {
+    bool json_out = false;
+    bool probe = true;
+    for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--format" && i + 1 < argc) {
+            json_out = (to_lower(argv[++i]) == "json");
+        } else if (arg == "--json") {
+            json_out = true;
+        } else if (arg == "--no-probe") {
+            probe = false;
+        } else if (arg == "-h" || arg == "--help") {
+            std::cout << "Usage: ghidrasql instances [--format json] [--no-probe]\n";
+            return 0;
+        } else {
+            std::cerr << "unknown instances option: " << arg << "\n";
+            return 1;
+        }
+    }
+    const auto list = ghidrasql::deep_link::discover_gui_instances("", probe, true);
+    if (json_out) {
+        xsql::json arr = xsql::json::array();
+        for (const auto& inst : list) {
+            arr.push_back(xsql::json{
+                {"pid", inst.pid},
+                {"url", inst.url},
+                {"bind", inst.bind},
+                {"port", inst.port},
+                {"auth_required", inst.auth_required},
+                {"project_path", inst.project_path},
+                {"project_name", inst.project_name},
+                {"program_path", inst.program_path},
+                {"program_name", inst.program_name},
+                {"sha256", inst.sha256},
+            });
+        }
+        std::cout << arr.dump(2) << "\n";
+        return 0;
+    }
+    if (list.empty()) {
+        std::cout << "No running Ghidra GUI LibGhidraHost instances found.\n";
+        return 0;
+    }
+    for (const auto& inst : list) {
+        std::cout << "pid=" << inst.pid << " url=" << inst.url;
+        if (!inst.project_name.empty()) std::cout << " project=" << inst.project_name;
+        if (!inst.program_path.empty()) std::cout << " program=" << inst.program_path;
+        if (inst.auth_required) std::cout << " [auth]";
+        std::cout << "\n";
+    }
+    return 0;
+}
+
+int run_link_subcommand(int argc, char** argv) {
+    if (argc < 3) {
+        std::cerr << "Usage: ghidrasql link <register|unregister|status|open> [options]\n";
+        return 1;
+    }
+    const std::string verb = to_lower(argv[2]);
+    if (verb == "-h" || verb == "--help") {
+        std::cout
+            << "Usage:\n"
+            << "  ghidrasql link register\n"
+            << "  ghidrasql link unregister\n"
+            << "  ghidrasql link status [--format json]\n"
+            << "  ghidrasql link open [--pid <n>] [--url <url>] [--auth <tok>] [--ghidra <dir>] [--timeout <sec>] [--no-launch] -- '<uri>'\n";
+        return 0;
+    }
+    if (verb == "status") {
+        bool json_out = false;
+        for (int i = 3; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (a == "--json" || (a == "--format" && i + 1 < argc && to_lower(argv[++i]) == "json")) {
+                json_out = true;
+            }
+        }
+        const auto st = ghidrasql::deep_link::get_uri_handler_status();
+        if (json_out) {
+            std::cout << xsql::json{
+                {"scheme", st.scheme},
+                {"registered", st.registered},
+                {"points_to_ghidrasql", st.points_to_ghidrasql},
+                {"location", st.location},
+                {"command", st.command},
+                {"previous_command", st.previous_command},
+            }.dump(2) << "\n";
+        } else {
+            std::cout << "scheme: " << st.scheme << "://\n"
+                      << "registered: " << (st.registered ? "yes" : "no") << "\n"
+                      << "location: " << st.location << "\n";
+            if (!st.command.empty()) std::cout << "command: " << st.command << "\n";
+            if (!st.previous_command.empty()) std::cout << "previous: " << st.previous_command << "\n";
+        }
+        return 0;
+    }
+    if (verb == "register") {
+        const auto exe = resolve_self_executable_path(argc > 0 ? argv[0] : nullptr);
+        const auto st = ghidrasql::deep_link::register_uri_handler(exe);
+        if (!st.error.empty()) {
+            std::cerr << "link register failed: " << st.error << "\n";
+            return 1;
+        }
+        std::cout << "Registered ghidrasql:// handler at " << st.location << "\n"
+                  << "command: " << st.command << "\n";
+        return 0;
+    }
+    if (verb == "unregister") {
+        const auto st = ghidrasql::deep_link::unregister_uri_handler();
+        if (!st.error.empty()) {
+            std::cerr << "link unregister failed: " << st.error << "\n";
+            return 1;
+        }
+        if (st.registered && !st.command.empty()) {
+            std::cout << "Restored previous ghidrasql:// handler: " << st.command << "\n";
+        } else {
+            std::cout << "Unregistered ghidrasql:// handler from " << st.location << "\n";
+        }
+        return 0;
+    }
+    if (verb == "open") {
+        ghidrasql::deep_link::OpenLinkOptions opts;
+        std::string uri;
+        bool after_dd = false;
+        for (int i = 3; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (!after_dd && arg == "--") {
+                after_dd = true;
+                continue;
+            }
+            if (!after_dd && arg == "--pid" && i + 1 < argc) {
+                opts.pid = std::stoll(argv[++i]);
+            } else if (!after_dd && arg == "--url" && i + 1 < argc) {
+                opts.url = argv[++i];
+            } else if (!after_dd && arg == "--auth" && i + 1 < argc) {
+                opts.auth_token = argv[++i];
+            } else if (!after_dd && arg == "--ghidra" && i + 1 < argc) {
+                opts.ghidra_install_dir = argv[++i];
+            } else if (!after_dd && arg == "--timeout" && i + 1 < argc) {
+                opts.timeout_seconds = std::stoi(argv[++i]);
+            } else if (!after_dd && arg == "--no-launch") {
+                opts.launch_if_needed = false;
+            } else if (uri.empty()) {
+                uri = arg;
+            } else {
+                std::cerr << "unexpected argument to link open: " << arg << "\n";
+                return 1;
+            }
+        }
+        if (uri.empty()) {
+            std::cerr << "link open requires a ghidrasql:// URI\n";
+            return 1;
+        }
+        const auto res = ghidrasql::deep_link::open_deep_link(uri, opts);
+        if (!res.ok) {
+            std::cerr << "link open failed: " << res.diagnostic << "\n";
+            return 1;
+        }
+        std::cout << "Navigated " << res.target_url << " (" << res.resolved_view << ")";
+        if (res.launched_gui) std::cout << " [launched GUI]";
+        std::cout << "\n";
+        return 0;
+    }
+    std::cerr << "unknown link subcommand: " << verb << "\n";
+    return 1;
+}
+
+}  // namespace
+
 int main(int argc, char** argv) {
+    if (argc >= 2) {
+        const std::string sub = to_lower(argv[1]);
+        if (sub == "instances") {
+            return run_instances_subcommand(argc, argv);
+        }
+        if (sub == "link") {
+            return run_link_subcommand(argc, argv);
+        }
+    }
     Args args;
     if (!parse_args(argc, argv, args)) {
         print_help();
         return 1;
     }
+
+#ifdef _WIN32
+    if (args.gui) {
+        // The legacy launchers use the CRT's narrow argv. GUI Properties and
+        // filesystem paths use UTF-8, so decode this mode from Windows' original
+        // UTF-16 command line without changing headless/connect argument handling.
+        int wide_count = 0;
+        LPWSTR* wide_args = CommandLineToArgvW(GetCommandLineW(), &wide_count);
+        if (!wide_args) { std::cerr << "Cannot read GUI command line\n"; return 1; }
+        std::vector<std::string> storage;
+        try {
+            for (int i = 0; i < wide_count; ++i) storage.push_back(gui_utf8(wide_args[i]));
+        } catch (const std::exception& error) {
+            LocalFree(wide_args); std::cerr << error.what() << "\n"; return 1;
+        }
+        LocalFree(wide_args);
+        std::vector<char*> utf8_args;
+        for (auto& value : storage) utf8_args.push_back(value.data());
+        Args decoded;
+        if (!parse_args(wide_count, utf8_args.data(), decoded)) return 1;
+        args = std::move(decoded);
+    }
+#endif
 
     if (args.help) {
         print_help();
@@ -1750,9 +2057,14 @@ int main(int argc, char** argv) {
     // requested.  --url must remain pure connect mode even if the environment
     // has a default Ghidra install path.
     if (args.ghidra.empty() && args.url.empty()) {
-        const char* env = std::getenv("GHIDRA_INSTALL_DIR");
-        if (env && *env) {
-            args.ghidra = env;
+#ifdef _WIN32
+        if (args.gui) {
+            if (const wchar_t* env = _wgetenv(L"GHIDRA_INSTALL_DIR"); env && *env) args.ghidra = gui_utf8(env);
+        } else
+#endif
+        {
+            const char* env = std::getenv("GHIDRA_INSTALL_DIR");
+            if (env && *env) args.ghidra = env;
         }
     }
 
@@ -1781,8 +2093,56 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // GUI owns its lifecycle. Reuse connect mode after verified startup.
+#ifdef GHIDRASQL_HAS_LIBGHIDRA
+    std::optional<libghidra::client::GuiClient> gui;
+#endif
+    if (args.gui) {
+        if (has_url || !has_ghidra || args.project.empty() || args.project_name.empty() ||
+            args.programs.size() != 1 || args.programs.front().empty()) {
+            std::cerr << "--gui requires --ghidra (or GHIDRA_INSTALL_DIR), --project, --project-name, "
+                         "and exactly one --program; --url is incompatible\n";
+            return 1;
+        }
+        if (!args.binary_paths.empty() || args.fresh || args.headless_passthrough ||
+            args.load_libraries || args.analyzers_explicit ||
+            args.analyze_explicit) {
+            std::cerr << "--gui cannot use binary imports, --fresh, analysis options, or headless passthrough arguments\n";
+            return 1;
+        }
+        if (args.shutdown_explicit || args.auto_save_explicit || args.keep_host) {
+            std::cerr << "--gui leaves save/discard and host lifetime under GUI control; "
+                         "--shutdown, --auto-save, and --keep-host are incompatible\n";
+            return 1;
+        }
+        if ((args.serve || args.mcp) && (!args.query.empty() || !args.sql_file.empty() || args.interactive)) {
+            std::cerr << "serve mode (--http/--mcp) cannot be combined with -q/-f/-i\n";
+            return 1;
+        }
+        if (!validate_server_ports(args, /*rpc_active=*/true)) return 1;
+#ifdef GHIDRASQL_HAS_LIBGHIDRA
+        libghidra::client::GuiProjectOptions options;
+        options.ghidra_dir = args.ghidra;
+        options.project_dir = args.project;
+        options.project_name = args.project_name;
+        options.program_path = args.programs.front();
+        options.bind = args.bind;
+        options.port = args.rpc_port_explicit ? args.rpc_port : 0;
+        options.auth_token = args.auth_token;
+        if (args.rpc_timeout_ms > 0) options.read_timeout = std::chrono::milliseconds(args.rpc_timeout_ms);
+        std::cerr << "Opening Ghidra GUI: " << args.project_name << " " << options.program_path << "\n";
+        try { gui.emplace(libghidra::client::LaunchGuiProject(std::move(options))); }
+        catch (const std::exception& error) { std::cerr << error.what() << "\n"; return 1; }
+        args.url = gui->base_url();
+        std::cerr << "GUI RPC: " << args.url << "\nLog: " << gui->log_path() << "\n";
+#else
+        std::cerr << "--gui requires libghidra source support\n";
+        return 1;
+#endif
+    }
+
     // Headless mode (--ghidra)
-    if (has_ghidra) {
+    if (has_ghidra && !args.gui) {
         if (!validate_headless_args(args)) {
             return 1;
         }
@@ -1846,10 +2206,14 @@ int main(int argc, char** argv) {
 
     // Auto-open when --project + --program are both set.
     const bool has_open_params = !args.project.empty() && !selected_program.empty();
-    opts.auto_open_program = has_open_params;
-    opts.project_path = args.project;
-    opts.project_name = args.project_name;
-    opts.program_path = selected_program;
+    opts.auto_open_program = has_open_params && !args.gui;
+    // Nonempty identifiers also request opening in LibGhidraSource. The GUI
+    // launcher already selected the program; attach without pinning its tab.
+    if (!args.gui) {
+        opts.project_path = args.project;
+        opts.project_name = args.project_name;
+        opts.program_path = selected_program;
+    }
     opts.read_only = args.readonly;
     opts.read_timeout_ms = args.rpc_timeout_ms;
     source = ghidrasql::create_libghidra_live_source(opts);
@@ -1859,9 +2223,9 @@ int main(int argc, char** argv) {
             << "(rebuild with GHIDRASQL_WITH_LIBGHIDRA and libghidra)\n";
         return 1;
     }
-    std::cout << "Using libghidra source at " << args.url << "\n";
+    (args.gui ? std::cerr : std::cout) << "Using libghidra source at " << args.url << "\n";
 
-    ghidrasql::QueryEngine engine(source);
+    ghidrasql::QueryEngine engine(source, make_engine_options(args));
     // Connect mode attaches to a program that is normally already analyzed, so it
     // re-analyzes only on an explicit --analyze (the headless default is not
     // applied here). A GUI-attached host reports NOT_SUPPORTED for this.
@@ -1880,6 +2244,9 @@ int main(int argc, char** argv) {
     http_options.port = args.port;
     http_options.bind_address = args.bind;
     http_options.auth_token = args.auth_token;
+    http_options.query_capabilities = engine.query_capabilities();
+    http_options.bound_parameters = true;
+    http_options.expected_source = true;
 
     if (args.serve) {
         int started_port = http.start(
@@ -1896,7 +2263,7 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> lock(session_mu);
                 return engine.refresh();
             },
-            {},
+            active_source_reads(engine, session_mu),
             [source]() {
                 if (!source->request_cancel()) {
                     throw std::runtime_error(
@@ -1907,7 +2274,7 @@ int main(int argc, char** argv) {
             std::cerr << "failed to start HTTP server\n";
             return 1;
         }
-        std::cout << "HTTP started at " << http.url() << "\n";
+        (args.gui ? std::cerr : std::cout) << "HTTP started at " << http.url() << "\n" << std::flush;
     }
 
 #ifdef GHIDRASQL_HAS_MCP
@@ -1931,7 +2298,7 @@ int main(int argc, char** argv) {
             std::cerr << "failed to start MCP server\n";
             return 1;
         }
-        std::cout << ghidrasql::format_mcp_info(started, args.bind);
+        (args.gui ? std::cerr : std::cout) << ghidrasql::format_mcp_info(started, args.bind) << std::flush;
     }
 #else
     if (args.mcp) {
@@ -1952,7 +2319,7 @@ int main(int argc, char** argv) {
     }
 
     if (!args.sql_file.empty()) {
-        return run_script(engine, args.sql_file, args.format);
+        return run_script(engine, args.sql_file, args.format, args.gui);
     }
 
     // --mcp is a serving action: an --mcp run (with or without --http) must keep

@@ -369,8 +369,8 @@ All detected functions in the binary.
 | `addr` | INT64 | | Function start address |
 | `name` | TEXT | UPDATE | Function name |
 | `size` | INT64 | | Function size in bytes |
-| `end_addr` | INT64 | | Function end address (addr + size) |
-| `flags` | INT64 | | Function flags |
+| `end_addr` | INT64 | | Exclusive body-envelope end; size is body-byte count and may differ from envelope span |
+| `flags` | INT64 | | Mask 1 indicates thunk; not a portable flag mask |
 | `namespace` | TEXT | | Namespace name |
 | `prototype` | TEXT | UPDATE | Function prototype |
 | `return_type` | TEXT | | Parsed return type from signature |
@@ -391,6 +391,61 @@ UPDATE funcs SET name = 'main' WHERE addr = 0x401000;
 -- Set function signature
 UPDATE funcs SET prototype = 'int main(int argc, char** argv)' WHERE addr = 0x401000;
 ```
+
+### function_scan
+
+Read-only source-bound function window. Visible columns are `addr`,
+`address_key` (16 lowercase hexadecimal digits, unsigned order), `name`, `size`,
+`end_addr`, `flags`, `namespace`, and `prototype`. Required hidden inputs are
+inclusive uint64-bit `_start` and `_end` (signed SQLite INTEGER encoding) and
+`_limit` (1..4096 rows per window, not a global catalog cap).
+
+```sql
+SELECT addr,address_key,name,size,namespace,prototype
+FROM function_scan WHERE _start=0 AND _end=-1 AND _limit=128
+ORDER BY address_key;
+```
+
+Continue at unsigned last address + 1, stopping at UINT64_MAX. Source pages
+are lazy and offset-free; missing inputs or unsupported sources fail explicitly.
+This operation supports address order, not global name/size sorting, rank seek
+or exact filtered counts. Ordinary `funcs LIMIT` and pattern queries still
+materialize the catalog. Use exact `funcs.addr` lookup for known function IDs.
+
+### function_indexes, function_queries, function_query_rows, function_query_locations
+
+Use these explicit disk resources only when `/status.query_capabilities` includes
+`function_index.rank.v1`. Insert a unique `index_id` with action `build`; poll
+`state,error,count_kind,row_count,source_context` until ready. Then insert a
+unique `query_id` with `index_id`, sort (`address`,`name`,`size`), direction
+(`asc`,`desc`), literal, filter_fields `name`, case_mode `sensitive`, and action
+`prepare`. Poll the query state. Nonready counts are SQL NULL/unknown; ready
+counts are exact, including zero. Index build and query preparation are explicit
+O(N) disk work and can be cancelled; no query is published partially.
+The formatted-v2 constant-false exception is nonempty literal text with an empty
+enabled field mask: after full definition validation and SQL compilation it
+skips snapshot row scanning/rendering and produces exact zero. The canonical
+hash, source/index fences, cancellation and preparation budgets remain intact.
+Unreachable per-row expressions are not evaluated; static malformed expressions
+and unsupported facts still fail. Empty text still means no filter.
+
+Read `function_query_rows` with required `_query_id`,`_start_rank` (zero based),
+`_limit` (1..4096) and `ORDER BY rank`. Visible fields: rank,addr,address_key,
+name,size,end_addr,flags,namespace,prototype. Locate a key through
+`function_query_locations` with required `_query_id`,`_address_key`; it returns
+rank, or no row if the subject is absent from a valid ready query.
+
+Name ordering uses UTF-8 BINARY; address ordering uses unsigned fixed hex keys;
+size means body-byte count. Ties use address ascending. Literal filtering is a
+case-sensitive name substring under the separate
+`function_index.literal_name_sensitive.v1` capability; wildcard characters are
+literal, and no all-column/regex/fuzzy semantics are implied.
+
+UPDATE action to `cancel` or `release` for owned IDs. A base release cascades to
+queries. State reads and windows renew both query and base leases; recheck state
+after idle. Source changes invalidate handles, requiring explicit new resources.
+SQL rollback does not undo asynchronous control operations. Use prepared bound
+requests; inspect a known ID after an uncertain reply instead of duplicating it.
 
 ### strings
 String literals found in the binary.
@@ -436,6 +491,12 @@ SELECT printf('0x%X', from_addr) as caller FROM xrefs WHERE to_addr = 0x401000 A
 
 **NOTE:** Unlike bnsql, ghidrasql's xrefs table does NOT have a pre-computed `from_func` column. Use the `callers`, `callees`, or `callgraph_edges` views for call graph analysis.
 
+`xrefs` lists references to program (memory) addresses only, as IDA's do. Ghidra
+also records references to stack and register variables and to external symbols,
+whose targets are offsets in other address spaces; those are not listed. A call
+or jump through an import shows as a `READ` of the import's slot
+(`imports.addr`) from that instruction.
+
 ### call_edges
 Raw call graph edges with addresses.
 
@@ -450,9 +511,9 @@ non-key, and unfiltered reads materialize the whole call-edge surface.
 | `src_func_addr` | INT64 | | Caller function address |
 | `src_func_name` | TEXT | | Caller function name |
 | `call_site` | INT64 | | Call instruction address |
-| `dst_addr` | INT64 | | Call target address |
-| `dst_func_addr` | INT64 | | Callee function address |
-| `dst_func_name` | TEXT | | Callee function or primary-symbol name |
+| `dst_addr` | INT64 | | Call target address. A call through an import targets the import's slot (`imports.addr`) |
+| `dst_func_addr` | INT64 | | Callee function address; 0 when the target is in no function (an import, an unresolved target) |
+| `dst_func_name` | TEXT | | Callee function or primary-symbol name; an import's name for a call through it |
 | `kind` | TEXT | | Call type |
 
 ### blocks
@@ -478,6 +539,9 @@ Control flow graph edges within functions.
 
 ### instructions
 Decoded instructions. Filter by `addr` range **or** by `func_addr` (both push down).
+These predicates narrow instruction rows, but function attribution still reads the
+full function catalog, even if `func_addr` is omitted or `LIMIT` is small. Numeric
+function extents do not certify discontiguous/shared native body membership.
 
 | Column | Type | Writable | Description |
 |--------|------|----------|-------------|
@@ -504,6 +568,8 @@ FROM instructions WHERE func_addr = 0x401000 ORDER BY addr;
 One row per decoded instruction operand (Ghidra `getDefaultOperandRepresentation` /
 `getOperandType` / `getOperandRefType`). Filter by `addr` (one instruction) **or**
 `func_addr` (both push down).
+Operand reads are narrowed; function attribution still enumerates the full
+function catalog regardless of the selected columns and result limit.
 
 | Column | Type | Writable | Description |
 |--------|------|----------|-------------|
@@ -731,13 +797,17 @@ DELETE FROM names WHERE addr = 0x401000;
 ```
 
 ### imports
-Imported functions from external libraries.
+Imported functions and data from external libraries.
 
 | Column | Type | Writable | Description |
 |--------|------|----------|-------------|
-| `addr` | INT64 | | Import address |
+| `addr` | INT64 | | The import's slot: the IAT/GOT pointer the program reads it through (IDA's import address). 0 when Ghidra records no such pointer |
 | `name` | TEXT | | Import name |
 | `module` | TEXT | | Source module/DLL |
+
+`addr` is a program address, so it joins: `xrefs.to_addr` (the reads of the slot,
+one per call or jump through the import) and `call_edges.dst_addr` /
+`callers.func_addr` (the calls through the import).
 
 ```sql
 -- Imports by module
@@ -745,6 +815,10 @@ SELECT module, COUNT(*) as cnt FROM imports GROUP BY module ORDER BY cnt DESC;
 
 -- Find kernel32 imports
 SELECT name FROM imports WHERE module LIKE '%kernel32%';
+
+-- Who calls an import?
+SELECT caller_name, printf('0x%X', caller_addr) AS call_site
+FROM callers WHERE func_addr = (SELECT addr FROM imports WHERE name = 'LoadLibraryW');
 ```
 
 ### entries
@@ -789,10 +863,11 @@ bytes, string bytes, defined-data bytes, initialized filler, AND
 uninitialized-block bytes. For an uninitialized byte, `value` is **NULL**
 (`is_initialized = 0`) — this preserves the "byte is 0" vs "byte is unknown"
 distinction. `WHERE is_initialized = 1` reproduces the initialized-only view.
-Served by a streaming windowed generator: a point (`addr =`) or range
-(`BETWEEN` / `>=` / `<=`) predicate streams only the requested window (no image
-materialization); an unconstrained scan streams the whole image in bounded
-memory but still visits every mapped byte — constrain by `addr` for speed.
+Byte values are paged within a point (`addr =`) or range (`BETWEEN` / `>=` / `<=`)
+window. Initialization still loads the full function catalog and window attribution
+items, regardless of selected columns or `LIMIT`. An unconstrained window loads
+image-wide attribution; total memory and source work are not bounded by the byte
+page alone. Constrain by `addr` and account for attribution costs.
 
 | Column | Type | Writable | Description |
 |--------|------|----------|-------------|
@@ -1306,20 +1381,25 @@ edges from colliding symbols and per-edge function lookup RPCs.
 |--------|------|-------------|
 | `src_func_addr` | INT64 | Caller function address |
 | `src_func_name` | TEXT | Caller function name |
-| `dst_func_addr` | INT64 | Callee function address |
-| `dst_func_name` | TEXT | Callee function name |
+| `dst_func_addr` | INT64 | Callee function address (0 for an import or unresolved target) |
+| `dst_func_name` | TEXT | Callee function name; the import's name for a call through an import |
 | `call_site` | INT64 | Call instruction address |
+| `dst_addr` | INT64 | Raw call target; the import's slot (`imports.addr`) for a call through an import |
 
 ```sql
 -- What does main call?
 SELECT dst_func_name, printf('0x%X', dst_func_addr) as addr
 FROM callgraph_edges WHERE src_func_name LIKE '%main%';
+
+-- Which functions call LoadLibraryW?
+SELECT DISTINCT src_func_name FROM callgraph_edges WHERE dst_func_name = 'LoadLibraryW';
 ```
 
 ### callers
-Who calls each resolved function. Exact `func_addr = X` predicates stay visible
-as `callgraph_edges.dst_func_addr = X` and use one bounded destination-function
-RPC. Use `disasm_calls` when unresolved/raw call targets must also be included.
+Who calls each function, import or unresolved target. Exact `func_addr = X`
+predicates stay visible as `callgraph_edges.dst_func_addr = X` (functions) and
+`callgraph_edges.dst_addr = X` (anything else) and use bounded RPCs. For an
+import, `func_addr` is its slot (`imports.addr`).
 
 | Column | Type | Description |
 |--------|------|-------------|
@@ -1910,14 +1990,14 @@ GhidraSQL can run as an HTTP server for remote queries.
 **Starting the server:**
 ```bash
 # Start with HTTP server
-ghidrasql --ghidra C:/ghidra_dist/ghidra_12.1_DEV --binary program.exe --http
+ghidrasql --ghidra C:/ghidra_dist/ghidra_12.2_PUBLIC --binary program.exe --http
 
 # List programs in a multi-program project and exit
-ghidrasql --ghidra C:/ghidra_dist/ghidra_12.1_DEV \
+ghidrasql --ghidra C:/ghidra_dist/ghidra_12.2_PUBLIC \
   --project C:/work/projects --project-name firmware --list-project-programs
 
 # Import multiple binaries and make one project program active
-ghidrasql --ghidra C:/ghidra_dist/ghidra_12.1_DEV \
+ghidrasql --ghidra C:/ghidra_dist/ghidra_12.2_PUBLIC \
   --project C:/work/projects --project-name firmware \
   --binary loader.exe --binary payload.exe --program /payload.exe --http
 
@@ -2022,5 +2102,357 @@ SELECT text FROM pseudocode WHERE func_addr = 0x401000;
 - **Always filter `pseudocode`, `decomp_lvars` by `func_addr` or exact `func_name`; filter `instructions` by `addr` range or `func_addr`**
 - **xrefs has NO `from_func` column** — use `callers`/`callees`/`callgraph_edges` views
 - **Comments need `source` column** for INSERT: `'eol'`, `'pre'`, `'post'`, `'plate'`
+- **GUI sessions own their save policy** — `--gui` keeps Ghidra and its host running after ghidrasql exits. `--readonly` blocks SQL program mutations and explicit save/discard even on an already-open GUI program; it does not change GUI actions.
 - **Normal shutdown saves by default** — discard/none/read-only must be explicit
 - **Use `printf('0x%X', addr)` for hex addresses** in output
+
+### Nullable native metadata and bounded point reads
+
+`program_info` is a single thin program row: program identity/revision, language,
+compiler, image base, nullable entry point, pointer_size_bytes,
+language_size_bits, processor, endianness and default-space description. Space
+columns are space_name, space_kind, address_size_bits,
+addressable_unit_size_bytes, space_min_offset, space_max_offset, is_overlay,
+physical_space_name. Offsets carry signed INTEGER bits for native uint64 bytes.
+`segments` and `memory_blocks` expose the same nullable descriptor; legacy
+bitness is nullable language size, not pointer size or space width.
+
+`primary_symbols` requires `_addr=?` and returns addr,name,kind,namespace,
+native_symbol_id,name_source,full_name, at most one primary nonexternal symbol.
+`memory_block_at` requires `_addr=?`, optional `_space=?` nonempty TEXT;
+start_addr/end_addr are half-open, plus name,size,perm,is_initialized and space
+columns. Positive memory.block_lookup.v1 is required; no catalog fallback.
+Native annotations `no_return`/`signature_source` on funcs/scan/query rows are
+nullable, distinct from name_source. No-return is not a control-flow proof.
+
+### Formatted query definitions and same-snapshot sets
+
+`function_queries` additionally accepts `spec_json` with version function_query.v2,
+mutually exclusive with its legacy sort/direction/literal inputs; read back
+canonical spec_json/spec_hash and fact_coverage. A display_expr.v1 projection
+uses typed fact/literal/text/hex_u64/decimal_i64/decimal_u64/concat/coalesce/eq/if
+expressions. The literal_filter.v1 mask ORs selected projected cells. Case
+sensitive is exact UTF-8 bytes; ascii_insensitive rejects non-ASCII participating
+cells. No regex, fuzzy, whole-word or Unicode-fold equivalence is advertised.
+Order is one typed fact or display field, asc/desc with independent nulls
+first/last and unsigned-address ascending tie. Budgets and field limits are
+required. display_fields JSON on query rows preserves the renderer's field IDs.
+
+`query_sets` INSERT(set_id,index_id,definition_json,action='create') accepts
+query_set.v1 all(query_id), ranges(query_id,ranges), keys(query_id,keys), and
+union/intersect/difference(left_set_id,right_set_id). Ranges are canonical
+half-open decimal-string rank pairs. At most4096 ranges/keys,64 DAG nodes,
+depth16. Sets pin their old query files after public release. Different query
+hashes are allowed only on the same exact index generation/key/fact profile.
+`query_set_membership` requires _set_id,_query_id,_start_rank,_limit and returns
+rank,address_key,member for every requested target rank. General algebra may
+have unknown count until explicit intersection materialization. Start
+`query_set_intersections` with intersection_id,result_set_id,set_id,
+target_query_id,budget_json,action='prepare'; ready results have exact count.
+`query_set_rows` requires _set_id,_start_rank,_limit and returns dense member_rank,
+original query_rank,address_key for a materialized set. Source changes stale
+all dependent handles; no cross-revision address rebinding is implied.
+
+Guarded rename receipts travel on the originating buffered JSON statement in
+extensions. Check statement.extensions.v1 and functions.rename.receipt.v1.
+Use receipt.effect_source_context as an opaque token; do not reconstruct it.
+The independently committed after-write receipt can be historical. Fresh exact
+context and the same primary native_symbol_id are required before treating a
+later row as the renamed subject. Other acknowledged row effects survive a
+later statement error; inspect extensions even on failure.
+
+Complete v2 bound specification example (pass this JSON as parameter ?3 to
+`INSERT INTO function_queries(query_id,index_id,spec_json,action) VALUES(?1,?2,?3,'prepare')`):
+
+```json
+{"version":"function_query.v2","projection":{"version":"display_expr.v1","fields":[{"id":"name_text","expr":{"op":"fact","name":"name"},"null_text":""},{"id":"entry_text","expr":{"op":"hex_u64","arg":{"op":"fact","name":"addr"},"width":8,"case":"upper","prefix":""},"null_text":""}]},"filter":{"version":"literal_filter.v1","op":"contains","fields":["name_text","entry_text"],"case":"sensitive","text":"parse"},"order":{"version":"query_order.v1","primary":{"kind":"fact","id":"addr","direction":"asc","nulls":"last"}},"budget":{"timeout_ms":60000,"max_vm_steps":1000000000,"max_database_bytes":1073741824,"max_field_bytes":16384}}
+```
+
+Unavailable constant: `{"op":"literal","type":"null","value":null}`.
+Text literal uses type `text` and string value; int64 literal uses type `int64`
+and canonical signed decimal string. Expressions accept only typed facts,
+literals, text(arg), hex_u64(arg,width,case,prefix), decimal_i64(arg),
+decimal_u64(arg), concat(args), coalesce(args), eq(left,right), and
+if(condition,then,else). NULL propagates through format/concat/eq/if condition;
+coalesce selects first non-NULL. Eq has no type coercion. Projected values must
+be TEXT or NULL; format integer facts explicitly. Unknown keys reject. Object
+keys and projection/filter field-ID sets canonicalize; expression argument
+order remains significant. Hash is SHA256 of UTF-8
+`ghidrasql.function_query.v2\nfunctions.facts.v2\n` plus canonical semantic JSON
+excluding budget, without Unicode normalization. `spec_json` returns canonical
+complete JSON. Capabilities identify algorithms, not native GUI equivalence.
+
+Limits: spec64KiB, fields16, AST nodes128/depth8, filter literal4096bytes,
+null_text/prefix256bytes, concat/coalesce1..16args, field ID ASCII identifier
+1..64bytes. Required budgets: timeout_ms1..3600000, max_vm_steps1000..1e12,
+max_database_bytes1MiB..1TiB, max_field_bytes1..65536. SQLite VM progress checks
+use1000-instruction quanta; main job DB bytes exclude temporary sort files.
+Preparation failure preserves prior ready query. Ready windows omit unrequested
+payload fields via colUsed and enforce32MiB aggregate payload; request fewer rows
+or fields on resource_exhausted.
+
+
+With query_sets.materialized_rows.v1, query_set_rows additionally exposes the
+retained target's addr,name,size,end_addr,flags,namespace,prototype,no_return,
+signature_source,segment_name,display_fields,query_id,spec_hash,fact_coverage,
+source_context. The first member_rank/query_rank/address_key columns and hidden
+window inputs are unchanged. Payload uses direct bounded disk joins to pinned
+immutable files even after public query/index release. No per-key native reads
+or revision RPCs occur. Preserve the original target descriptor/hash/profile;
+current-view formatting may differ. colUsed omits unrequested fields and32MiB
+bounds each materialized payload window. Non-v2 targets have NULL spec_hash and
+display_fields. Empty filter.fields with nonempty text is an empty OR: exact0
+matches; empty filter text remains no filter regardless of its mask.
+
+
+### Auxiliary state store (`state_info` and `state_kv`)
+
+Configure optional durable sidecar persistence (`state.sqlite` + `owner.sqlite`,
+outside the Ghidra project) via `--state-dir` (or `GHIDRASQL_STATE_DIR`, plus
+optional `--state-max-bytes` / `GHIDRASQL_STATE_MAX_BYTES`). When configured,
+`sql_capabilities` advertises `state.store.v1` and `state.kv.v1`.
+
+- `state_info` (read-only): `configured, directory, max_bytes, used_bytes, subsystems_json`.
+- `state_kv` (writable): `namespace, program_scope, key, value, value_type, updated_unix_ms`
+  (`value_type` ∈ `text|json|int|blob_b64`, `program_scope` defaults to `''`).
+  Supports `SELECT`, `INSERT`, `INSERT OR REPLACE`, `UPDATE`, `DELETE`; writes
+  are rejected when `--readonly` is set or the store is unconfigured.
+
+### Live GUI context & `ghidrasql://` deep links
+
+- `SELECT get_ui_context_json();` — captures the live Ghidra GUI state (`available: true`,
+  `focused_widget`, `panes`, `code_context` including `DecompilerLocation` line/token,
+  `selection`, and `highlight`). In headless/offline mode returns a stable
+  `{"available":false,...}` envelope (never NULL or an error).
+- `deep_links` — constrained generator (`WHERE resource = ... AND (addr = ... OR rva = ... OR name = ...)`)
+  emitting validated `ghidrasql://open/<resource>?...` URIs (collision-free with Ghidra's `ghidra://` server URLs).
+- `deep_link_parse` — parses and validates a `ghidrasql://` URI (`WHERE uri = '...'`).
+- `ghidra_instances` — discovers live Ghidra GUI `LibGhidraHost` instances (`pid`, `url`, `project_name`, `program_path`, `sha256`, `self`).
+- `SELECT ghidra_open_link(uri);` — steers the connected GUI via `UiService/NavigateUi` (gated behind `UPDATE runtime_settings SET value='1' WHERE key='enable_deep_link_navigation'` in headless sessions).
+- CLI handler: `ghidrasql instances`, `ghidrasql link register|unregister|status|open -- '<uri>'`.
+
+
+### Durable partitioned key collections
+
+Capability `collections.partitioned_keys.v1` runs as subsystem `"collections"` in
+the configured auxiliary state store (`state.sqlite`). `collection_partitions` requires `_partition_id` and returns one
+version/profile/resolution descriptor. `collection_buckets` requires partition,
+`_expected_version`, and either `_bucket_id`, or `_cursor_json`+`_limit` with optional
+exact `_group_key`. Group pages seek BINARY `(order_key,bucket_id)`; text `null`
+starts a page and `next_cursor_json` is SQL NULL at exhaustion. No default scans.
+Positive `collections.bucket_keyset.v2` negotiation additionally accepts explicit
+`bucket_cursor.v2` frames with partition/version/mode, optional required group_key
+in group mode, direction asc|desc, and after:null for the first page or a typed
+key tuple for continuation. Group tuples are {order_key,bucket_id}; global tuples
+are {bucket_id}. Both ordering keys reverse together. DESC limit1 reads the true
+indexed tail; an outer ORDER BY does not reverse a bounded ASC page. V1 stays ASC.
+These are unsigned seek frames, not authority tokens. Compare returned direction
+and scope against the request; namespace changes conflict. No allocator is implied.
+`collection_intents` requires partition/version, `_after_intent_id` (empty starts)
+and `_limit`; optional exact bucket/resolution-state filters are indexed.
+
+INSERT `collection_jobs(job_id,partition_id,idempotency_key,expected_version,
+request_json,budget_json,action='start')`; poll `_job_id` or partition+idempotency.
+Only action cancel/release is writable. Strict collection_request.v1 variants are
+create_partition, mutate (atomic bounded opaque metadata/group/order patches plus
+optional compact set assignment), and resolve_bucket. Resolve publishes an existing
+same-index query set, independently owned after job release. Job readiness alone
+is not proof of current source validity. Fully unresolved namespaces refuse every
+bucket/root result; historical metadata/intent stays inspectable. Same full-token
+and profile reindex is service-certified; no restart/address/receipt-only identity
+migration exists. Retirement checks empty durable intent and never deletes native
+function definitions. Global filtered-tree aggregation remains unsupported.
+
+Budgets use collection_budget.v1 and canonical positive decimal strings:
+timeout_ms1..3600000, max_work_steps1000..1e12, max_memory_bytes16..256MiB,
+max_durable_growth_bytes4096..64GiB, max_scratch_bytes65536..128GiB. Scratch must
+also cover rollback reservation and staging. Terminal states are ready/cancelled/
+stale/conflict/resource_exhausted/error/committed_stale. Preserve committed_version
+on committed_stale and surface resolution_required, never claim rollback. Outcomes
+are durable/idempotent; old released result IDs are not resurrected by replay.
+
+
+### Prepared collection projection (capability gated)
+
+Eleven bounded relations extend collections: collection_projection_jobs,
+collection_projection_info, collection_projection_groups, collection_view_info,
+collection_view_rows, collection_view_locations, collection_row_selections,
+collection_row_selection_membership, collection_row_selection_rows,
+collection_metadata_indexes and collection_label_lookups. Candidate capabilities
+collections.hierarchy_projection.v1, collections.typed_row_selection.v1 and
+collections.metadata_label_index.v1 stay disabled in ordinary builds pending
+promotion (experimental test builds also report
+experimental.collections.projection.lab.v1); the base
+collection capability does not imply them. Require the corresponding capability
+before use and follow the analysis skill's collection-projection reference.
+
+Projection jobs capture a resolved namespace/query snapshot, create/update leased
+immutable views, materialize typed mixed-row selections, explicitly extract entry
+sets and prepare/drop durable metadata text indexes. Row selections have a
+separate create/action control. Every read requires exact hidden point or bounded
+window inputs. A header selection selects only that row; subtree extraction is
+separate. Old views retain captured labels after metadata edits and stale on
+source change. Ready label indexes participate atomically in metadata edits.
+No native function deletion or source identity continuation is implied.
+
+Positive collections.ordered_row_selection.v1 additionally enables immutable
+mixed-row enumeration order. collection_row_selections appends read-only
+enumeration_profile and projection_id. Create ordered seeds/deltas through
+create_ordered_row_selection projection jobs. Visible seeds/runs require explicit
+traversal=preorder|postorder; run masks always use captured visible preorder ranks.
+first_row_selection returns result_selection_id containing exactly zero or one
+dense row; unknown/failed jobs never mean empty selection. order=selection
+materialization compacts while preserving sequence; retarget preserves ordered
+survivors under the same full source E. Existing membership painting may consume
+ordered resources. Clipboard's explicit eligible_preorder/visible materialization
+creates a separate traversal result; retain ordered command capture. Legacy
+unordered resources cannot be relabeled; legacy algebra rejects ordered operands.
+Work may grow with excluded members/tree search and remains budgeted. No gesture
+mapping, native mutation, source migration or native selection policy is implied.
+
+
+The authenticated GET /project/active source-context read works in GUI, headless
+and --url HTTP sessions. It reports one actual full source freshness snapshot;
+program_id and modification_number are lossless TEXT, file_version/time remain
+signed integers, and source_context is the canonical opaque guard. success=false
+means unavailable, not active=false. Genuine no-program state has active=false
+and NULL source_context. This read does not enable project lifecycle mutations.
+
+
+### Staged bucket metadata (experimental, lab gated)
+
+Five registered point/window relations exist for the explicit lab implementation:
+collection_metadata_jobs (18 visible/21 total), collection_bucket_sets (13/14),
+collection_bucket_set_rows (7/10), collection_metadata_plans (15/16),
+collection_metadata_plan_rows (11/14). Presence alone does not establish support;
+configured explicit lab builds advertise collections.bucket_sets.v1 and collections.bucket_metadata_plans.v1; ordinary builds omit them. Metadata jobs accept
+INSERT job_id,partition_id,idempotency_key,expected_version,request_json,budget_json,
+action=start; only UPDATE action=cancel|release is allowed afterward. No DELETE.
+Use collection_budget.v1 and bound parameters. Resource rows require exact IDs,
+_start_rank>=0 and _limit1..4096; never inventory-scan these resources.
+
+collection_metadata_request.v1 captures bucket_selection.v1 keys/all_live/group or
+source-bound ordered groups_from_rows, prepares immutable bucket_reparent.v1 plans,
+or releases a named bucket_set/metadata_plan. Preserve declared enumeration and
+metadata. Explicit overlap reject|ancestors_dominate|each and duplicates allow|reject
+are required; label uniqueness concerns affected final target pairs only. Hierarchy
+depth256 is not a total folder-count limit. Append order is finite66-character
+ASCII lexicographic order with keys1..128; exhaustion publishes nothing. Functions
+retain their query ordering. No implicit subtree entry subtraction or list expansion.
+
+collection_jobs applies exact collection_request.v2:
+{version,op:apply_bucket_metadata_plan,plan_id,expected_plan_sha256,assignment,
+resolution_guard}. Both optional objects require explicit null when absent. A real
+assignment carries the existing resolution/index/source/set/destination guard;
+a separate resolution_guard contains resolution_id,index_id,source_context and
+must be null when assignment is nonnull. Null/null is native-independent and
+invalidates current resolution on effective publication. A guarded apply checks
+full E/coverage/namespace at admission and around commit. Receipts publish no
+transient result/anchor handles. All plan metadata, assignment, index maintenance
+and durable receipt share one writer CAS, V+1 once or V for a true no-op.
+
+Dispatch v2 apply before the legacy terminal decoder. publication_unknown means
+recovery_required with no commit or no-publication proof: retain original admission,
+block release/retry, and await supported SQLite journal recovery plus the original
+outcome. Never map this to clean error/cancelled or zero effects. Known commits
+remain ready/committed_stale with original V. Durable replay precedes transient
+resource lookup; never rebuild an expired plan under the same key. Transient request
+keys also have durable tombstones and cannot be recycled after restart/expiry.
+
+
+Experimental collection_label_presence is a read-only point (5 visible/10 total):
+index_id,namespace_version,group_key,label,present plus required hidden equality
+_partition_id,_expected_version,_index_id,_group_key,_label. One successful frame
+contains INTEGER0|1; duplicate identities still mean present=1. Index/namespace/
+coverage failures never become absence. Legacy collection_label_lookups remains
+unique-or-ambiguous; outer LIMIT/EXISTS cannot bypass producer ambiguity failure.
+The presence capability is advertised only by configured explicit lab builds; require positive negotiation.
+
+The experimental metadata-only folder hierarchy adds eight relations:
+collection_metadata_tree_namespaces/jobs/indexes/queries/views/rows/groups/locations
+(each suffix names its own table). Configured explicit lab builds advertise collections.metadata_tree.v1;
+require positive negotiation. Ordinary builds reject these operations. They use
+metadata workspace/partition/original-V identities, with no source context, native
+index, facts or intents. Never supply their IDs as mixed-row/function handles.
+Index capture includes at most1M live buckets/root and validates depth<=256. Queries
+use exact UTF-8 contains|prefix literals and matches_and_ancestors closure; sibling
+label|order_key asc|desc always ties by binary UUID asc. Root is implicit, outside
+both dense rank spaces. Views are immutable; expansion returns a new ID. Rows need
+_view_id,_start_rank,_limit1..4096; groups need _index_id,_bucket_id; locations need
+_view_id,_bucket_id and return exactly one visible|hidden|outside_query|implicit_root|
+absent frame. Unknown/expired handles and storage failures are errors, never absence.
+Use metadata_tree_request.v1 plus collection_budget.v1 for jobs, preserving original
+request/key/V for replay and release. Public index/query/view quotas8/8/16 also share
+64 physical/public slots. publication_unknown keeps NULL result/count and the original
+job; recovery_required blocks affected cache reads/edits. Do not release/retry that
+job or infer an organization/native outcome from private cache recovery.
+
+For pure metadata paths, the corresponding positive staged/presence/tree capability
+is sufficient without collections.partitioned_keys.v1 or function_index.rank.v1.
+Those native gates stay unchanged. Require the configured store/existing namespace
+and any metadata-label index; no cold metadata namespace creation is implied.
+Guarded assignment/source extraction still requires its own full native/index/set
+or selection authority. Never manufacture native partition/resolution fields.
+
+The optional collection_metadata_tree_row_contexts surface requires positive
+collections.metadata_tree_branch_context.v1 negotiation, advertised only by configured
+explicit lab builds. Ordinary builds reject the operation. Do not emulate it. It requires
+_view_id,_start_rank,_limit1..256 and returns exactly ten visible fields:
+visible_rank,eligible_rank,bucket_id,parent_visible_rank,has_next_sibling,
+ancestor_has_next_sibling_json,view_id,query_id,index_id,namespace_version.
+Join context to rows using the complete immutable envelope and both ranks/UUID.
+Top-level parent rank is NULL; flags are exact next eligible sibling predicates.
+The JSON boolean ancestor array excludes root/self and has depth-1 elements.
+Reads poll request cancellation/deadline and meter private SQLite:10M mixed work
+units,30s,32MiB and stricter request limits apply. Work units combine producer checks
+and1000-unit progress callbacks, not a strict total VM-opcode count; short statements
+may complete/reset before a callback. Errors remain errors.
+
+
+Function index identity coverage uses `functions.facts.v3`. Its `entry_scope` is
+NULL for legacy numeric producers, empty indexes and unavailable entry metadata.
+A positive `functions.default_entry_scope.v1` descriptor carries the original full
+Source, exact native entry-space name, `native_space_offset.v1` identity and the
+explicit `native_default_space_entries.v1` producer contract. Every returned
+entry must agree; mixed/missing/present or invalid metadata fails construction.
+The descriptor is stored once per index and retained unchanged by query views,
+sets and hierarchy projections. File readers verify its stored index/scope
+identity and full Source against the original retained descriptor. Numeric row
+keys and their equality stay unchanged: consumers must bind the exact descriptor
+when composing a qualified target. Old v2 coverage cannot qualify an entry.
+An empty index remains usable without inventing a space. A name qualifies entry
+identity only; it does not prove body-space, mappedness, operation eligibility or
+an all-space inventory. Formatted query semantic schema/hash stays v2, separate
+from this v3 identity coverage. Native function-facts admission remains separately
+gated; this metadata does not register or advertise a facts/mutation capability.
+
+
+The read-only `function_facts` point table exposes `source_context_json` and
+`report_json`, with one required hidden TEXT `_request_json`. Schema presence
+does not establish readiness: the SQL feature `functions.facts.forward.v1` is
+currently withheld pending producer/consumer qualification. Clients must require
+that feature before dispatch and retain an original qualified entry, full Source
+and native context; they must not invent a space or refresh a failed request.
+The native read capability `functions.facts.scalar.v1` is separate from SQL readiness
+and any writer capability. It covers the qualified scalar profile, including
+read-only programs, rather than arbitrary frame or signature layouts.
+
+The statement-owned public `functions.facts.forward.v1` extension carries bounded
+CBOR/base64 observations bound to the exact request bytes. A statement admits at
+most one originating Source read; additional filters fail before another read.
+Retain SQL completion/errors separately from SDK diagnostics. The SDK entry marker
+does not certify an RPC or native execution. Missing/incomplete evidence prevents
+a successful facts snapshot; SQL failure never means that the SDK was not entered.
+Source fences are optimistic observations, not one atomic native snapshot. The
+table has no INSERT, UPDATE, DELETE or automatic mutation surface.
+
+An embedding may explicitly construct a prepared annotation profile with
+`QueryEngineOptions.function_annotation_forwarding`. Its conditional control table
+is `function_annotation_requests(request_json TEXT)`, accepting only the exact
+bound statement `INSERT INTO function_annotation_requests(request_json) VALUES(?1)`.
+Require both `functions.no_return.forward.v1` and `functions.authority.v1` and an
+original qualified read; table presence is not permission. This profile uses a
+versioned SQL lifecycle token distinct from native Source/E, retires old handles
+after possible dispatch, and withholds legacy rename authority. Ordinary native
+Sources do not implement this prepared setter; it is absent by default. Transport
+errors or absent replies imply uncertainty and never authorize an automatic retry.

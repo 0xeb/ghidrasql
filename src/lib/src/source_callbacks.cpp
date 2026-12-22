@@ -5,6 +5,9 @@
 // See LICENSE.
 
 #include <ghidrasql/source.hpp>
+#include "internal/function_annotation_request.hpp"
+#include "internal/function_facts_wire.hpp"
+#include <algorithm>
 
 namespace ghidrasql {
 namespace {
@@ -21,6 +24,38 @@ public:
 
     bool read_functions(std::vector<model::FunctionRow>& out) const override {
         return read_rows(callbacks_.read_functions, out);
+    }
+    bool supports_function_scan() const override {
+        return static_cast<bool>(callbacks_.read_function_page);
+    }
+    bool supports_function_index() const override {
+        return callbacks_.consistent_freshness &&
+            (callbacks_.read_function_page || callbacks_.read_function_entry_page) && callbacks_.read_freshness_token;
+    }
+    bool supports_function_entry_pages() const override {
+        return static_cast<bool>(callbacks_.read_function_entry_page);
+    }
+    bool read_function_entry_page(std::uint64_t start, std::uint64_t end, std::size_t limit,
+                                 FunctionEntryPage& out) const override {
+        out = {};
+        return callbacks_.read_function_entry_page && callbacks_.read_function_entry_page(start, end, limit, out);
+    }
+    bool supports_feature(const std::string& feature) const override {
+        return std::find(callbacks_.features.begin(), callbacks_.features.end(), feature) != callbacks_.features.end();
+    }
+    bool read_primary_symbol_at(std::int64_t address, std::vector<model::SymbolRow>& out) const override {
+        out.clear();
+        return callbacks_.read_primary_symbol_at && callbacks_.read_primary_symbol_at(address, out);
+    }
+    bool read_memory_block_at(std::int64_t address, const std::optional<std::string>& space,
+                              std::vector<model::MemoryBlockRow>& out) const override {
+        out.clear();
+        return callbacks_.read_memory_block_at && callbacks_.read_memory_block_at(address, space, out);
+    }
+    bool read_function_page(std::uint64_t start, std::uint64_t end, std::size_t limit,
+                            std::vector<model::FunctionRow>& out) const override {
+        out.clear();
+        return callbacks_.read_function_page && callbacks_.read_function_page(start, end, limit, out);
     }
 
     bool read_function_at(std::int64_t address, model::FunctionRow& out) const override {
@@ -366,6 +401,55 @@ public:
         return callbacks_.read_program_revision(out);
     }
 
+    bool supports_function_facts() const override {
+        return callbacks_.read_function_facts && callbacks_.consistent_freshness &&
+            callbacks_.read_freshness_token && supports_feature(function_facts::kNativeCapability);
+    }
+
+    bool read_function_facts(const function_facts::Request& request,
+                             function_facts::Result& result) const override {
+        result = {};
+        const auto fail = [&](const char* code, const char* message) {
+            result.source_error_code = code;
+            result.source_error_message = message;
+            return false;
+        };
+        if (!supports_function_facts()) return Source::read_function_facts(request, result);
+        try {
+            function_facts::detail::validate(request);
+        } catch (const std::invalid_argument&) {
+            return fail("invalid_argument", "Invalid scalar function facts request");
+        } catch (const function_facts::detail::Json::exception&) {
+            return fail("invalid_argument", "Invalid scalar function facts text");
+        }
+        SourceFreshnessToken actual;
+        if (!read_freshness_token(actual)) return fail("source_unavailable", "Source freshness is unavailable");
+        result.source_before = actual;
+        if (actual != request.source_scope.expected_source)
+            return fail("context_mismatch", "Original Source context no longer matches");
+        result.status = function_facts::Status::Unknown;
+        callbacks_.read_function_facts(request, result);
+        // SDK status/report remain original even if validation or a later poll
+        // fails. No failed/partial read becomes a successful SQL snapshot.
+        if (result.status != function_facts::Status::Success ||
+            !result.source_error_code.empty() || !result.source_error_message.empty()) return false;
+        if (!function_facts::detail::success_evidence_consistent(result))
+            return fail("invalid_data", "Scalar facts success has contradictory SDK evidence");
+        try {
+            if (!result.report) return fail("invalid_data", "Scalar function facts report is absent");
+            function_facts::detail::validate_report(*result.report, request.native_request);
+        } catch (const std::invalid_argument&) {
+            return fail("invalid_data", "Invalid originating scalar function facts report");
+        } catch (const function_facts::detail::Json::exception&) {
+            return fail("invalid_data", "Invalid scalar function facts report text");
+        }
+        if (!read_freshness_token(actual)) return fail("source_unavailable", "Source freshness after read is unavailable");
+        result.source_after = actual;
+        if (actual != request.source_scope.expected_source)
+            return fail("context_mismatch", "Source context changed around scalar facts read");
+        return true;
+    }
+
     bool read_pseudocode(std::vector<model::PseudocodeRow>& out) const override {
         return read_rows(callbacks_.read_pseudocode, out);
     }
@@ -408,6 +492,84 @@ public:
 
     bool read_live_meta(std::vector<model::LiveMetaRow>& out) const override {
         return read_rows(callbacks_.read_live_meta, out);
+    }
+
+    bool read_ui_context(model::UiContextSnapshot& out) const override {
+        out = {};
+        if (!callbacks_.read_ui_context) {
+            out.available = false;
+            out.source = "headless";
+            return false;
+        }
+        return callbacks_.read_ui_context(out);
+    }
+
+    bool navigate_ui(const model::UiNavigationRequest& request,
+                     model::UiNavigationResult& out) override {
+        out = {};
+        if (!callbacks_.navigate_ui) {
+            out.diagnostic = "UI navigation requires a live Ghidra GUI host";
+            return false;
+        }
+        return callbacks_.navigate_ui(request, out);
+    }
+
+    bool supports_function_no_return() const override {
+        return (callbacks_.set_function_no_return || callbacks_.set_prepared_function_no_return) && callbacks_.consistent_freshness &&
+            callbacks_.read_freshness_token && supports_feature(function_annotation::kNativeCapability);
+    }
+
+    bool supports_prepared_function_no_return() const override {
+        return callbacks_.set_prepared_function_no_return && callbacks_.consistent_freshness &&
+            callbacks_.read_freshness_token &&
+            std::find(callbacks_.features.begin(), callbacks_.features.end(),
+                      function_annotation::kNativeCapability) != callbacks_.features.end();
+    }
+
+    void set_function_no_return(const function_annotation::Request& request,
+                                function_annotation::Result& result,
+                                function_annotation::ExecutionObserver* observer = nullptr) override {
+        // All validation/allocation here precedes the callback. Once entered,
+        // preserve its original result, including known evidence on exception.
+        result = {};
+        if ((observer && !supports_prepared_function_no_return()) || !supports_function_no_return()) {
+            Source::set_function_no_return(request, result);
+            return;
+        }
+        try {
+            function_annotation::detail::validate(request);
+        } catch (const std::invalid_argument&) {
+            result.code = "invalid_argument";
+            result.message = "Invalid guarded NoReturn request";
+            return;
+        } catch (const function_annotation::detail::Json::exception&) {
+            result.code = "invalid_argument";
+            result.message = "Invalid guarded NoReturn text";
+            return;
+        }
+        SourceFreshnessToken actual;
+        if (!read_freshness_token(actual)) {
+            result.code = "source_unavailable";
+            result.message = "Source freshness is unavailable";
+            return;
+        }
+        if (actual != request.source_scope.expected_source) {
+            result.code = "context_mismatch";
+            result.message = "Original Source context no longer matches";
+            return;
+        }
+        // This is an admission precheck. The callback must still enforce the
+        // original native E/profile/exact ID/prior under native synchronization.
+        // Do not refresh E, retry, read back or overwrite the callback's receipt.
+        result.status = function_annotation::Status::Unknown;
+        if (observer) callbacks_.set_prepared_function_no_return(request, result, *observer);
+        else if (callbacks_.set_function_no_return) callbacks_.set_function_no_return(request, result);
+        else {
+            struct DirectObserver final : function_annotation::ExecutionObserver {
+                bool before_sdk() noexcept override { return true; }
+            } direct;
+            callbacks_.set_prepared_function_no_return(request, result, direct);
+        }
     }
 
     bool rename_function(std::int64_t address, const std::string& new_name) override {

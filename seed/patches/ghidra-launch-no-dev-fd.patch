@@ -1,6 +1,6 @@
---- ghidra_12.1.2_PUBLIC/support/launch.sh.orig
-+++ ghidra_12.1.2_PUBLIC/support/launch.sh
-@@ -172,16 +172,18 @@
+--- support/launch.sh.orig
++++ support/launch.sh
+@@ -171,16 +171,18 @@
  # Get the configurable environment variables from the launch properties
  # Only set them if they are currently unset or empty
  while IFS=$'\r\n' read -r line; do
@@ -21,7 +21,7 @@
  
  # Add extra macOS VM arguments
  if [ "$(uname -s)" = "Darwin" ]; then
-@@ -238,4 +240,3 @@
+@@ -237,4 +239,3 @@
  	set -o noglob; "${JAVA_CMD}" "${VMARGS_FROM_LAUNCH_PROPS[@]}" "${VMARGS_FROM_LAUNCH_SH[@]}" ${VMARGS_FROM_CALLER} -showversion -cp "${CPATH}" ghidra.Ghidra ${CLASSNAME} "${ARGS[@]}"
  	exit $?
  fi

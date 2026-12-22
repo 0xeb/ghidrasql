@@ -7,6 +7,7 @@
 #include <ghidrasql/ghidrasql.hpp>
 
 #include <xsql/thinclient/http_query_server.hpp>
+#include "internal/function_annotation_http.hpp"
 
 #include <chrono>
 #include <thread>
@@ -14,6 +15,7 @@
 namespace ghidrasql {
 
 HttpServer::Options::Options() = default;
+HttpServer::HttpServer() = default;
 
 xsql::json query_result_to_json(const QueryResult& result) {
     xsql::json j;
@@ -24,6 +26,7 @@ xsql::json query_result_to_json(const QueryResult& result) {
         j["warnings"] = result.warnings;
     }
     j["elapsed_ms"] = result.elapsed_ms;
+    if (!result.extensions.empty()) j["extensions"] = result.extensions.value();
     if (!result.success) {
         j["error"] = result.error;
         return j;
@@ -32,7 +35,12 @@ xsql::json query_result_to_json(const QueryResult& result) {
     j["columns"] = result.columns;
     j["rows"] = xsql::json::array();
     for (const auto& row : result.rows) {
-        j["rows"].push_back(row.values);
+        xsql::json cells = xsql::json::array();
+        for (std::size_t i = 0; i < row.values.size(); ++i) {
+            if (i < row.nulls.size() && row.nulls[i]) cells.push_back(nullptr);
+            else cells.push_back(row.values[i]);
+        }
+        j["rows"].push_back(std::move(cells));
     }
     j["row_count"] = result.rows.size();
     return j;
@@ -50,10 +58,12 @@ xsql::ScriptStatementResult to_script_stmt(const QueryResult& src, std::size_t i
     dst.timed_out = src.timed_out;
     dst.partial = src.partial;
     dst.warnings = src.warnings;
+    dst.extensions = src.extensions;
     dst.columns = src.columns;
     dst.rows.reserve(src.rows.size());
     for (const auto& row : src.rows) {
         dst.rows.push_back(row.values);
+        dst.cell_null.push_back(row.nulls);
     }
     dst.row_count = dst.rows.size();
     return dst;
@@ -221,6 +231,10 @@ int HttpServer::start(
         } guard{&active_queries_};
         return fn(sql, opts);
     };
+    cfg.bound_parameters = options_.bound_parameters;
+    cfg.expected_source = options_.expected_source;
+    if (options_.function_annotation_recovery)
+        cfg.prepare_buffered_response_recovery = prepare_annotation_http_recovery;
 
     return launch(std::move(cfg));
 }
@@ -291,6 +305,7 @@ void HttpServer::configure_common(
         xsql::json extra;
         extra["running"] = is_running();
         extra["port"] = port();
+        extra["query_capabilities"] = options_.query_capabilities;
         if (info_fn_) {
             extra["info"] = info_fn_();
         }

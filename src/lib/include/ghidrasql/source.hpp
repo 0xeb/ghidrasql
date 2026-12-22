@@ -16,6 +16,17 @@
 
 namespace ghidrasql::model {
 
+struct AddressSpaceInfo {
+    std::string name;
+    std::string kind;
+    std::uint32_t address_size_bits = 0;
+    std::uint32_t addressable_unit_size_bytes = 0;
+    std::uint64_t min_offset = 0;
+    std::uint64_t max_offset = 0;
+    bool is_overlay = false;
+    std::optional<std::string> physical_space_name;
+};
+
 struct ProgramInfoRow {
     std::string tool_name = "ghidra";
     std::string program_name;
@@ -33,6 +44,13 @@ struct ProgramInfoRow {
     // Entry point; valid only when has_entry_point (0 is a valid address).
     std::int64_t entry_point = 0;
     bool has_entry_point = false;
+    std::string program_id;
+    std::string binding_id;
+    std::optional<AddressSpaceInfo> default_address_space;
+    std::optional<std::uint32_t> pointer_size_bytes;
+    std::optional<std::uint32_t> language_size_bits;
+    std::optional<std::string> processor;
+    std::optional<std::string> endianness;
 };
 
 // One `binary` table fact: the canonical key/value/type row shape shared
@@ -64,6 +82,19 @@ struct FunctionRow {
     // Ghidra's authoritative Function.getParameterCount() (excludes the varargs
     // "..."). funcs.arg_count reads this instead of splitting the prototype string.
     std::int64_t param_count = 0;
+    std::optional<bool> no_return;
+    std::optional<std::string> signature_source;
+};
+
+// Historical native after-write observation, not a current-state locator.
+struct FunctionMutationReceipt {
+    std::string binding_id;
+    std::uint64_t modification_number = 0, subject_symbol_id = 0, entry_address = 0;
+    std::string address_space_name;
+};
+struct FunctionRenameResult {
+    std::string canonical_name;
+    std::optional<FunctionMutationReceipt> receipt;
 };
 
 struct SegmentRow {
@@ -73,6 +104,7 @@ struct SegmentRow {
     std::string segment_class;
     int perm = 0;
     int bitness = 0;
+    std::optional<AddressSpaceInfo> address_space;
 };
 
 struct MemoryBlockRow {
@@ -91,6 +123,7 @@ struct MemoryBlockRow {
     // blocks are read via paged read_bytes, uninitialized ones emit NULL-value
     // rows from this metadata alone.
     int is_initialized = 1;
+    std::optional<AddressSpaceInfo> address_space;
 };
 
 struct MemoryByteRow {
@@ -123,6 +156,14 @@ struct SymbolRow {
     // symbols. Source metadata for deriving `entries`, not a public `names`
     // column.
     int is_external_entry_point = 0;
+    // External symbols only: the memory address of the pointer the program
+    // reaches the symbol through (PE IAT slot, ELF GOT entry), 0 when none.
+    // An external symbol's `address` is an EXTERNAL-space offset that no
+    // memory address equals; this is the address SQL reports for an import.
+    std::int64_t import_slot = 0;
+    std::optional<std::string> native_symbol_id;
+    std::optional<std::string> name_source;
+    std::optional<std::string> full_name;
 };
 
 struct ImportRow {
@@ -677,9 +718,122 @@ struct LiveMetaRow {
     std::string lineage;
 };
 
+struct UiViewSnapshot {
+    std::string name;
+    std::string title;
+    std::string sub_title;
+    std::string owner;
+    std::string category;
+    bool is_address = false;
+    bool is_decompiler = false;
+    bool is_chooser_like = false;
+    bool visible = false;
+    bool is_focused = false;
+};
+
+struct UiFunctionSnapshot {
+    std::string name;
+    std::uint64_t start = 0;
+    std::uint64_t end = 0;
+    std::uint64_t size = 0;
+};
+
+struct UiBlockSnapshot {
+    std::string name;
+    std::uint64_t start = 0;
+    std::uint64_t end = 0;
+};
+
+struct UiDecompilerSnapshot {
+    std::int32_t line_number = 0;
+    std::int32_t char_pos = 0;
+    std::string token_text;
+    std::string selected_text;
+    std::string highlighted_text;
+    bool has_function_entry = false;
+    std::uint64_t function_entry = 0;
+};
+
+struct UiCodeContextSnapshot {
+    bool has_address = false;
+    std::uint64_t addr = 0;
+    std::string address_space;
+    std::string location_kind;
+    std::string source;
+    std::optional<UiFunctionSnapshot> function;
+    std::optional<UiBlockSnapshot> block;
+    std::optional<UiDecompilerSnapshot> decompiler;
+};
+
+struct UiRangeSnapshot {
+    bool has_range = false;
+    std::uint64_t start = 0;
+    std::uint64_t end = 0;
+    std::uint64_t range_count = 0;
+    std::uint64_t byte_count = 0;
+    std::vector<std::string> preview_lines;
+    std::string text;
+};
+
+struct UiProgramSnapshot {
+    std::string project_path;
+    std::string project_name;
+    std::string program_path;
+    std::string program_name;
+    std::string sha256;
+    bool has_image_base = false;
+    std::uint64_t image_base = 0;
+};
+
+struct UiContextSnapshot {
+    bool available = false;
+    std::string source = "headless";
+    std::int64_t timestamp_ms = 0;
+    std::uint64_t sequence = 0;
+    std::string error;
+    std::optional<UiViewSnapshot> focused_view;
+    std::vector<UiViewSnapshot> open_views;
+    UiCodeContextSnapshot code_context;
+    UiRangeSnapshot selection;
+    UiRangeSnapshot highlight;
+    std::optional<UiProgramSnapshot> program;
+};
+
+struct UiNavigationRequest {
+    std::string target_kind;
+    bool has_addr = false;
+    std::uint64_t addr = 0;
+    std::string address_space;
+    std::string name;
+    std::string view;
+    bool bring_to_front = false;
+    bool has_selection = false;
+    std::uint64_t selection_start = 0;
+    std::uint64_t selection_end = 0;
+};
+
+struct UiNavigationResult {
+    bool navigated = false;
+    std::string resolved_view;
+    bool has_addr = false;
+    std::uint64_t resolved_addr = 0;
+    std::string diagnostic;
+};
+
 }  // namespace ghidrasql::model
 
 namespace ghidrasql {
+
+namespace function_annotation {
+struct Request;
+struct Result;
+class ExecutionObserver;
+enum class ObservationKind;
+}
+namespace function_facts {
+struct Request;
+struct Result;
+}
 
 struct SourceFreshnessToken {
     std::string program_id;
@@ -688,6 +842,7 @@ struct SourceFreshnessToken {
     std::string file_id;
     std::int64_t file_version = 0;
     std::int64_t file_last_modified_time = 0;
+    std::string binding_id;
 
     bool operator==(const SourceFreshnessToken& other) const {
         return program_id == other.program_id &&
@@ -695,12 +850,32 @@ struct SourceFreshnessToken {
             program_path == other.program_path &&
             file_id == other.file_id &&
             file_version == other.file_version &&
-            file_last_modified_time == other.file_last_modified_time;
+            file_last_modified_time == other.file_last_modified_time && binding_id == other.binding_id;
     }
 
     bool operator!=(const SourceFreshnessToken& other) const {
         return !(*this == other);
     }
+};
+
+// Metadata transport support is separate from a qualified, nonempty scope.
+enum class FunctionEntryProducer {
+    unqualified,
+    native_default_space_entries_v1
+};
+struct FunctionEntryRow {
+    model::FunctionRow function;
+    std::optional<std::string> entry_address_space_name;
+};
+struct FunctionEntryPage {
+    FunctionEntryProducer producer = FunctionEntryProducer::unqualified;
+    std::vector<FunctionEntryRow> rows;
+};
+// Retained once per index. Qualifies entry identity, not body/byte operations.
+struct FunctionEntryScope {
+    SourceFreshnessToken expected_source;
+    std::string address_space_name;
+    FunctionEntryProducer producer = FunctionEntryProducer::unqualified;
 };
 
 class Source;
@@ -712,6 +887,7 @@ struct LibGhidraSourceOptions {
     std::string project_path;
     std::string project_name;
     std::string program_path;
+    // Reject program mutations and save/discard even when attaching without auto-open.
     bool read_only = false;
     // HTTP read timeout for libghidra RPCs (per-call wall-clock budget).
     // 0 = use libghidra's default (120s). Tune lower (e.g. 30000) when
@@ -721,8 +897,15 @@ struct LibGhidraSourceOptions {
 };
 
 struct SourceCallbacks {
+    std::vector<std::string> features;
+    std::function<bool(std::int64_t, std::vector<model::SymbolRow>&)> read_primary_symbol_at;
+    std::function<bool(std::int64_t, const std::optional<std::string>&, std::vector<model::MemoryBlockRow>&)> read_memory_block_at;
     std::function<bool(std::vector<model::ProjectFileRow>&)> read_project_files;
     std::function<bool(std::vector<model::FunctionRow>&)> read_functions;
+    std::function<bool(std::uint64_t, std::uint64_t, std::size_t,
+                       std::vector<model::FunctionRow>&)> read_function_page;
+    std::function<bool(std::uint64_t, std::uint64_t, std::size_t,
+                       FunctionEntryPage&)> read_function_entry_page;
     std::function<bool(std::vector<model::FunctionRow>&)> read_leaf_functions;
     std::function<bool(std::int64_t, model::FunctionRow&)> read_function_at;
     std::function<bool(std::vector<model::SegmentRow>&)> read_segments;
@@ -800,6 +983,12 @@ struct SourceCallbacks {
     std::function<bool(std::vector<model::FunctionTagMappingRow>&)> read_function_tag_mappings;
     std::function<bool(model::ProgramInfoRow&)> read_program_info;
     std::function<bool(SourceFreshnessToken&)> read_freshness_token;
+    // Opt in only when token reads synchronize with ordinary source writers.
+    bool consistent_freshness = false;
+    // Scalar p1 reader: per-call native discovery/identity/coverage admission is
+    // mandatory. SDK evidence survives local Source mismatch or an exception.
+    std::function<void(const function_facts::Request&, function_facts::Result&)>
+        read_function_facts;
     std::function<bool(std::int64_t&)> read_program_revision;
     std::function<bool(std::vector<model::PseudocodeRow>&)> read_pseudocode;
     std::function<bool(std::vector<model::DecompLvarRow>&)> read_decomp_lvars;
@@ -813,6 +1002,19 @@ struct SourceCallbacks {
     std::function<bool(std::vector<model::TransactionRow>&)> read_transactions;
     std::function<bool(std::vector<model::LiveMetaRow>&)> read_live_meta;
     std::function<bool(std::int64_t, const std::string&)> rename_function;
+    // The callback must atomically enforce the original native context, exact
+    // subject, profile and optional guards. A preceding freshness read alone
+    // does not provide that guarantee. Static feature membership is not live
+    // READY: the callback must enforce per-call SDK discovery/admission too.
+    // Set Result's SDK invocation marker
+    // immediately before the typed SDK call and preserve its evidence on throw.
+    // No SQL write capability is implied.
+    std::function<void(const function_annotation::Request&, function_annotation::Result&)>
+        set_function_no_return;
+    // Separate opt-in: legacy two-argument dispatchers cannot qualify prepared
+    // SQL forwarding. Availability is local metadata and must perform no I/O.
+    std::function<void(const function_annotation::Request&, function_annotation::Result&,
+                       function_annotation::ExecutionObserver&)> set_prepared_function_no_return;
     // (address, old_name, new_name): renames exactly the symbol named old_name.
     std::function<bool(std::int64_t, const std::string&, const std::string&)> rename_symbol;
     std::function<bool(std::int64_t, const std::string&)> delete_symbol;
@@ -884,6 +1086,8 @@ struct SourceCallbacks {
     std::function<int(const std::string&)> parse_declarations;
     std::function<std::string(std::int64_t)> decompile;
     std::function<std::optional<model::DecompilationDetail>(std::int64_t)> decompile_detail;
+    std::function<bool(model::UiContextSnapshot&)> read_ui_context;
+    std::function<bool(const model::UiNavigationRequest&, model::UiNavigationResult&)> navigate_ui;
 };
 
 std::shared_ptr<Source> create_libghidra_live_source(const LibGhidraSourceOptions& options);
@@ -962,6 +1166,13 @@ public:
 
     // Last error message from a failed write operation (empty if none).
     virtual std::string last_error() const;
+    // Statement-scoped context is owned by the calling thread. Unsupported
+    // sources reject a present token, and clearing must always succeed.
+    virtual bool set_expected_source(const std::optional<std::string>& context) {
+        return !context;
+    }
+    virtual bool supports_expected_source() const { return false; }
+    virtual bool may_produce_function_receipts() const { return supports_feature("functions.rename.receipt.v1"); }
 
     // Request out-of-band cancellation of an operation currently blocked in
     // this source. Live transports may override this; fixture and callback
@@ -971,6 +1182,27 @@ public:
     // Direct live row readers. Default implementation returns false (no data).
     virtual bool read_project_files(std::vector<model::ProjectFileRow>& out) const;
     virtual bool read_functions(std::vector<model::FunctionRow>& out) const;
+    virtual bool supports_function_scan() const { return false; }
+    virtual bool supports_function_index() const { return false; }
+    virtual bool supports_function_entry_pages() const { return false; }
+    virtual bool read_function_entry_page(std::uint64_t, std::uint64_t, std::size_t,
+                                         FunctionEntryPage& out) const {
+        out = {}; return false;
+    }
+    virtual bool supports_feature(const std::string&) const { return false; }
+    virtual bool read_primary_symbol_at(std::int64_t, std::vector<model::SymbolRow>& out) const {
+        out.clear(); return false;
+    }
+    virtual bool read_memory_block_at(std::int64_t, const std::optional<std::string>&,
+                                     std::vector<model::MemoryBlockRow>& out) const {
+        out.clear(); return false;
+    }
+    // Inclusive unsigned entry bounds, ascending entries, at most limit rows.
+    // Unsupported sources have no bulk materialization fallback.
+    virtual bool read_function_page(std::uint64_t, std::uint64_t, std::size_t,
+                                   std::vector<model::FunctionRow>& out) const {
+        out.clear(); return false;
+    }
     // Functions with no outgoing call-like references. Live backends should
     // classify these inside the native analysis host instead of transferring
     // and aggregating the entire xref graph in SQL.
@@ -1116,6 +1348,12 @@ public:
     virtual bool read_function_tag_mappings(std::vector<model::FunctionTagMappingRow>& out) const;
     virtual bool read_program_info(model::ProgramInfoRow& out) const;
     virtual bool read_freshness_token(SourceFreshnessToken& out) const;
+    virtual bool supports_function_facts() const { return false; }
+    // False can still carry original SDK success/report with a later Source
+    // mismatch. Only true admits a native report with matching Source polls;
+    // it does not make those polls a combined locked snapshot or future guard.
+    virtual bool read_function_facts(const function_facts::Request& request,
+                                     function_facts::Result& result) const;
     virtual bool read_program_revision(std::int64_t& out) const;
     virtual bool read_pseudocode(std::vector<model::PseudocodeRow>& out) const;
     // Per-function P-code at the requested maturity (High=refined SSA, Raw=per-instruction).
@@ -1138,9 +1376,34 @@ public:
     // Undo/redo history and the open transaction, if any.
     virtual bool read_transactions(std::vector<model::TransactionRow>& out) const;
     virtual bool read_live_meta(std::vector<model::LiveMetaRow>& out) const;
+    virtual bool read_ui_context(model::UiContextSnapshot& out) const;
+    virtual bool navigate_ui(const model::UiNavigationRequest& request,
+                             model::UiNavigationResult& out);
+    // Base RPC URL when backed by a live LibGhidraHost transport (empty otherwise).
+    virtual std::string transport_url() const;
 
     // Optional write callbacks.
+    virtual bool supports_function_no_return() const { return false; }
+    // Pure bound-session eligibility. Must not initialize/open a configured
+    // target or call freshness, discovery or other provider helpers.
+    virtual bool supports_prepared_function_no_return() const { return false; }
+    // Metadata only; never performs discovery, opens a target or grants writes.
+    virtual function_annotation::ObservationKind function_annotation_observation_kind() const noexcept;
+    virtual void set_function_no_return(const function_annotation::Request& request,
+                                        function_annotation::Result& result,
+                                        function_annotation::ExecutionObserver* observer = nullptr);
     virtual bool rename_function(std::int64_t address, const std::string& new_name);
+    // Legacy sources have no stronger receipt claim. Their canonical readback
+    // preserves existing behavior; native overrides use the mutation response.
+    virtual bool rename_function_with_result(std::int64_t address, const std::string& name,
+                                             model::FunctionRenameResult& result) {
+        result = {};
+        if (!rename_function(address, name)) return false;
+        model::FunctionRow row;
+        if (!read_function_at(address, row) || row.address != address) return false;
+        result.canonical_name = row.name;
+        return true;
+    }
     // Renames exactly the symbol `old_name` at `address` (primary or not).
     virtual bool rename_symbol(
         std::int64_t address, const std::string& old_name, const std::string& new_name);

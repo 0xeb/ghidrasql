@@ -5,6 +5,9 @@
 // See LICENSE.
 
 #include <ghidrasql/source.hpp>
+#include <ghidrasql/function_annotation.hpp>
+#include <ghidrasql/function_annotation_observation.hpp>
+#include <ghidrasql/function_facts.hpp>
 
 #include <algorithm>
 #include <limits>
@@ -636,6 +639,13 @@ bool Source::read_freshness_token(SourceFreshnessToken& out) const {
     out = {};
     return false;
 }
+bool Source::read_function_facts(const function_facts::Request&,
+                                  function_facts::Result& result) const {
+    result = {};
+    result.source_error_code = "not_supported";
+    result.source_error_message = "Guarded scalar function facts are unavailable";
+    return false;
+}
 bool Source::read_program_revision(std::int64_t& out) const {
     out = 0;
     return false;
@@ -653,7 +663,29 @@ bool Source::read_program_options(std::vector<model::ProgramOptionRow>& out) con
 bool Source::read_analysis_passes(std::vector<model::AnalysisPassRow>& out) const { return clear_and_fail(out); }
 bool Source::read_transactions(std::vector<model::TransactionRow>& out) const { return clear_and_fail(out); }
 bool Source::read_live_meta(std::vector<model::LiveMetaRow>& out) const { return clear_and_fail(out); }
+bool Source::read_ui_context(model::UiContextSnapshot& out) const {
+    out = {};
+    out.available = false;
+    out.source = "headless";
+    return false;
+}
+bool Source::navigate_ui(const model::UiNavigationRequest&, model::UiNavigationResult& out) {
+    out = {};
+    out.diagnostic = "UI navigation requires a live Ghidra GUI host";
+    return false;
+}
+std::string Source::transport_url() const { return {}; }
 
+function_annotation::ObservationKind Source::function_annotation_observation_kind() const noexcept {
+    return function_annotation::ObservationKind::OwnedDto;
+}
+void Source::set_function_no_return(const function_annotation::Request&,
+                                    function_annotation::Result& result,
+                                    function_annotation::ExecutionObserver*) {
+    result = {};
+    result.code = "not_supported";
+    result.message = "Guarded NoReturn mutation is unavailable";
+}
 bool Source::rename_function(std::int64_t, const std::string&) { return false; }
 bool Source::rename_symbol(std::int64_t, const std::string&, const std::string&) { return false; }
 bool Source::delete_symbol(std::int64_t, const std::string&) { return false; }

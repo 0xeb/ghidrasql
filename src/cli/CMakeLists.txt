@@ -34,3 +34,7 @@ set_target_properties(ghidrasql-cli PROPERTIES
 install(TARGETS ghidrasql-cli
     RUNTIME DESTINATION bin
 )
+
+if(WIN32)
+    target_link_libraries(ghidrasql-cli PRIVATE shell32)
+endif()

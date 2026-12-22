@@ -2661,6 +2661,10 @@ std::vector<model::FunctionFrameRow> derive_function_frame_rows(const std::share
     if (source->read_stack_frames(rows)) {
         return rows;
     }
+    if (!source->last_error().empty()) {
+        xsql::set_vtab_error(source->last_error());
+        return {};
+    }
     return derive_function_frame_rows_fallback(source);
 }
 
@@ -2669,6 +2673,10 @@ std::vector<model::FunctionFrameRow> derive_function_frame_rows_for(
     std::vector<model::FunctionFrameRow> rows;
     if (source->read_stack_frames_in_range(func_addr, func_addr, rows)) {
         return rows;
+    }
+    if (!source->last_error().empty()) {
+        xsql::set_vtab_error(source->last_error());
+        return {};
     }
     // Fallback path has no cheap per-function form — derive all, then filter.
     auto all = derive_function_frame_rows_fallback(source);

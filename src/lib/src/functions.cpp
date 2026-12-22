@@ -9,6 +9,7 @@
 #include <ghidrasql/source.hpp>
 #include <xsql/database.hpp>
 #include <xsql/functions.hpp>
+#include <xsql/json.hpp>
 
 #include <sqlite3.h>
 
@@ -626,6 +627,148 @@ void register_sql_functions(
             notify_source_mutation(on_source_mutation);
         }
         ctx.result_int(ok ? 1 : 0);
+    });
+
+    // Family-compatible live UI context snapshot (exact mirror of idasql/bnsql's
+    // get_ui_context_json()): live GUI state when attached to LibGhidraHostPlugin,
+    // stable {available:false} JSON envelope in headless/offline mode (never NULL).
+    db.register_function("get_ui_context_json", 0, [&source](xsql::FunctionContext& ctx, int, xsql::FunctionArg*) {
+        auto hex_u64 = [](std::uint64_t v) {
+            std::ostringstream oss;
+            oss << "0x" << std::hex << v;
+            return oss.str();
+        };
+        auto view_json = [](const model::UiViewSnapshot& v) {
+            return xsql::json{
+                {"name", v.name},
+                {"title", v.title},
+                {"sub_title", v.sub_title},
+                {"owner", v.owner},
+                {"category", v.category},
+                {"is_address", v.is_address},
+                {"is_decompiler", v.is_decompiler},
+                {"is_chooser_like", v.is_chooser_like},
+                {"visible", v.visible},
+                {"is_focused", v.is_focused},
+            };
+        };
+
+        model::UiContextSnapshot snap;
+        const bool ok = source.read_ui_context(snap);
+        xsql::json env;
+        env["available"] = ok && snap.available;
+        xsql::json cap{
+            {"source", snap.source.empty() ? (env["available"].get<bool>() ? "gui" : "headless") : snap.source},
+            {"fresh", ok && snap.available},
+            {"error", snap.error.empty() ? xsql::json(nullptr) : xsql::json(snap.error)},
+        };
+        if (snap.sequence > 0) cap["sequence"] = snap.sequence;
+        if (snap.timestamp_ms > 0) cap["timestamp_ms"] = snap.timestamp_ms;
+        env["capture"] = std::move(cap);
+
+        if (!env["available"].get<bool>()) {
+            env["code_context"] = xsql::json{{"has_address", false}};
+            ctx.result_text(env.dump());
+            return;
+        }
+
+        if (snap.focused_view) {
+            env["focused_widget"] = view_json(*snap.focused_view);
+        } else {
+            env["focused_widget"] = nullptr;
+        }
+
+        xsql::json panes = xsql::json::array();
+        for (const auto& v : snap.open_views) {
+            panes.push_back(view_json(v));
+        }
+        env["panes"] = std::move(panes);
+
+        if (snap.program) {
+            xsql::json prog{
+                {"project_path", snap.program->project_path},
+                {"project_name", snap.program->project_name},
+                {"program_path", snap.program->program_path},
+                {"program_name", snap.program->program_name},
+                {"sha256", snap.program->sha256},
+            };
+            if (snap.program->has_image_base) {
+                prog["image_base"] = hex_u64(snap.program->image_base);
+            }
+            env["program"] = std::move(prog);
+        }
+
+        xsql::json cc{{"has_address", snap.code_context.has_address}};
+        if (snap.code_context.has_address) {
+            cc["addr"] = hex_u64(snap.code_context.addr);
+            if (!snap.code_context.address_space.empty()) {
+                cc["address_space"] = snap.code_context.address_space;
+            }
+            if (!snap.code_context.location_kind.empty()) {
+                cc["location_kind"] = snap.code_context.location_kind;
+            }
+            cc["source"] = snap.code_context.source.empty() ? "focused_view" : snap.code_context.source;
+            if (snap.code_context.function) {
+                cc["function"] = {
+                    {"name", snap.code_context.function->name},
+                    {"start", hex_u64(snap.code_context.function->start)},
+                    {"end", hex_u64(snap.code_context.function->end)},
+                    {"size", snap.code_context.function->size},
+                };
+            }
+            if (snap.code_context.block) {
+                cc["block"] = {
+                    {"name", snap.code_context.block->name},
+                    {"start", hex_u64(snap.code_context.block->start)},
+                    {"end", hex_u64(snap.code_context.block->end)},
+                };
+            }
+        }
+        if (snap.code_context.decompiler) {
+            const auto& dc = *snap.code_context.decompiler;
+            xsql::json d{
+                {"line_number", dc.line_number},
+                {"char_pos", dc.char_pos},
+                {"token_text", dc.token_text},
+                {"selected_text", dc.selected_text},
+                {"highlighted_text", dc.highlighted_text},
+            };
+            if (dc.has_function_entry) {
+                d["function_entry"] = hex_u64(dc.function_entry);
+            }
+            cc["decompiler"] = std::move(d);
+        }
+        env["code_context"] = std::move(cc);
+
+        xsql::json sel{{"has_selection", snap.selection.has_range}};
+        if (snap.selection.has_range) {
+            sel["start"] = hex_u64(snap.selection.start);
+            sel["end"] = hex_u64(snap.selection.end);
+            sel["range_count"] = snap.selection.range_count;
+            sel["byte_count"] = snap.selection.byte_count;
+            sel["text_lines"] = snap.selection.preview_lines;
+            if (!snap.selection.text.empty()) sel["text"] = snap.selection.text;
+        } else {
+            sel["start"] = nullptr;
+            sel["end"] = nullptr;
+            sel["text_lines"] = xsql::json::array();
+        }
+        env["selection"] = std::move(sel);
+
+        xsql::json hl{{"has_highlight", snap.highlight.has_range}};
+        if (snap.highlight.has_range) {
+            hl["start"] = hex_u64(snap.highlight.start);
+            hl["end"] = hex_u64(snap.highlight.end);
+            hl["range_count"] = snap.highlight.range_count;
+            hl["byte_count"] = snap.highlight.byte_count;
+            if (!snap.highlight.text.empty()) hl["text"] = snap.highlight.text;
+        } else {
+            hl["start"] = nullptr;
+            hl["end"] = nullptr;
+        }
+        env["highlight"] = std::move(hl);
+
+        ctx.result_text(env.dump());
     });
 }
 

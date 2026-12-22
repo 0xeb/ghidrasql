@@ -9,7 +9,7 @@
 #include <xsql/database.hpp>
 #include <xsql/json.hpp>
 #include <xsql/query_script.hpp>
-#include <xsql/thinclient/http_query_server.hpp>
+#include <ghidrasql/state_store.hpp>
 
 #include <atomic>
 #include <cstddef>
@@ -19,6 +19,11 @@
 #include <string>
 #include <vector>
 
+namespace xsql::thinclient {
+struct http_query_server_config;
+class http_query_server;
+}
+
 namespace ghidrasql {
 
 class Source;
@@ -27,6 +32,8 @@ struct LibGhidraSourceOptions;
 
 struct Row {
     std::vector<std::string> values;
+    // Parallel SQL NULL mask; text "NULL" and empty text remain actual text.
+    std::vector<char> nulls;
 
     const std::string& operator[](size_t i) const;
     size_t size() const;
@@ -41,14 +48,28 @@ struct QueryResult {
     bool timed_out = false;
     bool partial = false;
     int elapsed_ms = 0;
+    xsql::StatementExtensions extensions;
 
     size_t row_count() const;
     bool empty() const;
 };
 
+struct QueryEngineOptions {
+    // Optional segment labels require program metadata and native block points.
+    // Disable them for an entry-only index; coverage then reports unavailable.
+    bool function_index_segment_enrichment = true;
+    // Explicit embedding opt-in. Requires an already eligible prepared Source;
+    // unsupported/cold sources are rejected before any discovery or I/O.
+    bool function_annotation_forwarding = false;
+    // Optional durable auxiliary state store config (CLI/API overrides
+    // GHIDRASQL_STATE_DIR / GHIDRASQL_STATE_MAX_BYTES).
+    StateStoreConfig state_store;
+};
+
 class QueryEngine {
 public:
-    explicit QueryEngine(std::shared_ptr<Source> source = nullptr);
+    explicit QueryEngine(std::shared_ptr<Source> source = nullptr,
+                         QueryEngineOptions options = {});
 
     QueryEngine(const QueryEngine&) = delete;
     QueryEngine& operator=(const QueryEngine&) = delete;
@@ -74,6 +95,9 @@ public:
     std::vector<std::string> list_tables();
     std::string schema_for(const std::string& table);
     std::string info();
+    // One current, lossless source binding snapshot; no project lifecycle action.
+    std::string active_source_json() const;
+    std::vector<std::string> query_capabilities() const;
 
     bool is_valid() const;
     const std::string& error() const;
@@ -152,6 +176,12 @@ public:
         int port = 8081;
         std::string bind_address = "127.0.0.1";
         std::string auth_token;
+        std::vector<std::string> query_capabilities;
+        bool bound_parameters = false;
+        bool expected_source = false;
+        // Embedding-only guarded annotation profile; prepares a bounded
+        // emergency response before execution. Delivery can still fail.
+        bool function_annotation_recovery = false;
         // /health/deep flips `healthy` to false when the oldest in-flight
         // query has been running longer than this threshold. /query latency
         // for cold decompiles is typically sub-second; values older than a
@@ -199,7 +229,7 @@ public:
         ProjectBodyFn close_program;
     };
 
-    HttpServer() = default;
+    HttpServer();
     ~HttpServer();
 
     HttpServer(const HttpServer&) = delete;

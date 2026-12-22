@@ -11,7 +11,11 @@
 #include <fastmcpp/tools/manager.hpp>
 #include <fastmcpp/tools/tool.hpp>
 #include <nlohmann/json.hpp>
+#if __has_include(<xsql/thinclient/url_host.hpp>)
+#include <xsql/thinclient/url_host.hpp>
+#else
 #include <xsql/thinclient/clipboard.hpp>
+#endif
 
 #include <sstream>
 #include <unordered_map>

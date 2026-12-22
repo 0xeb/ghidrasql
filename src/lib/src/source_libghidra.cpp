@@ -5,15 +5,19 @@
 // See LICENSE.
 
 #include <ghidrasql/source.hpp>
+#include "internal/mutation_receipts.hpp"
+#include "internal/function_facts_wire.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdlib>
 #include <cstdint>
 #include <iostream>
 #include <iterator>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -22,8 +26,11 @@
 #include <utility>
 
 #ifdef GHIDRASQL_HAS_LIBGHIDRA
+#include "internal/function_annotation_original_call.hpp"
+#include "internal/function_facts_libghidra.hpp"
 #include <libghidra/http.hpp>
 #include <xsql/vtable.hpp>
+#include <xsql/json.hpp>
 
 #include <cstdlib>
 
@@ -80,15 +87,252 @@ namespace ghidrasql {
 
 #ifdef GHIDRASQL_HAS_LIBGHIDRA
 class LibGhidraSource final : public Source {
+    inline static thread_local std::unordered_map<const LibGhidraSource*,
+        libghidra::client::ExpectedProgramContext> expected_contexts_;
 public:
     static constexpr std::uint64_t kAllAddressesMin = 0;
     static constexpr std::uint64_t kAllAddressesMax = std::numeric_limits<std::uint64_t>::max();
+
+    function_annotation::ObservationKind function_annotation_observation_kind() const noexcept override {
+        return function_annotation::ObservationKind::RetainedSdk;
+    }
+    bool supports_prepared_function_no_return() const override {
+        std::lock_guard<std::mutex> lock(mu_);
+        return annotation_bound_locked(); // Metadata only: no initialization, discovery or RPC.
+    }
+    bool supports_function_no_return() const override {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!annotation_bound_locked()) {
+            last_error_ = options_.read_only ? "not_supported: SQL source is read-only" :
+                "not_supported: explicit active read binding required for guarded NoReturn";
+            return false;
+        }
+        const auto status = annotation_readiness_locked();
+        if (!status.ok()) {
+            last_error_ = "NoReturn readiness [" + status.code + "]: " + status.message;
+            return false;
+        }
+        last_error_.clear();
+        return true;
+    }
+    void set_function_no_return(const function_annotation::Request& request,
+                               function_annotation::Result& result,
+                               function_annotation::ExecutionObserver* observer = nullptr) override {
+        namespace fa = function_annotation;
+        result = {};
+        std::lock_guard<std::mutex> lock(mu_);
+        const auto refuse = [&](const std::string& code, const std::string& message) {
+            // Readiness/freshness RPC failure precedes the typed mutator. Do not
+            // mislabel its diagnostics as a mutation SDK Error/report.
+            result.code = code; result.message = message;
+            last_error_ = code + ": " + message;
+        };
+        if (!annotation_bound_locked()) {
+            refuse("not_supported", options_.read_only ? "SQL source is read-only" :
+                "explicit active read binding required for guarded NoReturn"); return;
+        }
+        try { fa::detail::validate(request); }
+        catch (const std::invalid_argument& error) { refuse("invalid_argument", error.what()); return; }
+        if (!request.native_request.expected_symbol_id || !request.native_request.expected_no_return) {
+            refuse("invalid_argument", "explicit original ID and prior boolean required"); return;
+        }
+        // Dedicated no-open path. Neither freshness nor writable/open Source
+        // helpers may be called here, even with auto_open_program=false.
+        auto revision = client_.GetRevision();
+        if (!revision.ok()) {
+            annotation_binding_.reset();
+            refuse(revision.status.code, revision.status.message); return;
+        }
+        if (revision_token(*revision.value) != request.source_scope.expected_source) {
+            annotation_binding_.reset();
+            refuse("source_context_changed", "original full Source changed before guarded NoReturn"); return;
+        }
+        auto readiness = annotation_readiness_locked();
+        if (!readiness.ok()) { refuse(readiness.code, readiness.message); return; }
+        const auto& input = request.native_request;
+        libghidra::client::SetFunctionNoReturnRequest native;
+        native.expected_context = {input.expected_context.binding_id, input.expected_context.modification_number};
+        native.target = {input.target.address_space_name, input.target.entry_address};
+        native.expected_symbol_id = input.expected_symbol_id;
+        native.profile_id = input.profile_id;
+        native.desired_no_return = input.desired_no_return;
+        native.expected_no_return = input.expected_no_return;
+        last_error_.clear();
+        if (!fa::original::call(result, observer, [&]() { return client_.SetFunctionNoReturn(native); }))
+            refuse("access_conflict", "pre-entry observer refused guarded NoReturn");
+        // SDK return, error/Any and throw paths retain their ORIGINAL owner.
+        // No allocating diagnostics, DTO conversion or last_error copy here.
+    }
 
     bool request_cancel() const override {
         // Deliberately do not take mu_: the query thread can hold it while
         // blocked inside an RPC. HttpClient::Cancel uses a dedicated control
         // connection and is safe to call concurrently with that RPC.
         return client_.Cancel().ok();
+    }
+    bool supports_function_index() const override {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!ensure_session_open_locked()) return false;
+        const auto capabilities = client_.GetCapabilities();
+        if (!ok_or_record_error_locked(capabilities, "GetCapabilities")) return false;
+        last_error_.clear();
+        return std::any_of(capabilities.value->begin(), capabilities.value->end(), [](const auto& capability) {
+            return capability.id == "session.revision.read_lock.v1" && capability.status == "ready";
+        });
+    }
+
+    bool supports_function_facts() const override {
+        std::lock_guard<std::mutex> lock(mu_);
+        // Discovery must not open a program or collapse operational errors into
+        // an absent profile. Per-call typed SDK admission remains independent.
+        const auto capabilities = client_.GetCapabilities();
+        if (!capabilities.ok() && capabilities.status.code == "not_supported") {
+            last_error_.clear();
+            return false;
+        }
+        if (!capabilities.ok()) {
+            last_error_ = "GetCapabilities for scalar facts failed [" + capabilities.status.code +
+                "]: " + capabilities.status.message;
+            throw std::runtime_error(last_error_);
+        }
+        last_error_.clear();
+        const libghidra::client::Capability* match = nullptr;
+        for (const auto& capability : *capabilities.value) {
+            if (capability.id != function_facts::kNativeCapability) continue;
+            if (match) return false;
+            match = &capability;
+        }
+        return match && match->status == "ready";
+    }
+
+    bool read_function_facts(const function_facts::Request& request,
+                             function_facts::Result& result) const override {
+        result = {};
+        std::lock_guard<std::mutex> lock(mu_);
+        const auto fail = [&](const char* code, const std::string& message) {
+            result.source_error_code = code;
+            result.source_error_message = message;
+            last_error_ = std::string(code) + ": " + message;
+            return false;
+        };
+        try {
+            function_facts::detail::validate(request);
+        } catch (const std::invalid_argument&) {
+            return fail("invalid_argument", "Invalid scalar function facts request");
+        } catch (const function_facts::detail::Json::exception&) {
+            return fail("invalid_argument", "Invalid scalar function facts text");
+        }
+        // The typed SDK owns the authoritative per-call capability gate. A
+        // discovery bool would collapse degraded into unsupported and lose the
+        // SDK's access_conflict/operational diagnostics. It may reject locally
+        // without a Facts RPC; the invocation marker refers to the typed method.
+        if (!ensure_session_open_locked()) return fail("source_unavailable", last_error_);
+        auto before = client_.GetRevision();
+        if (!ok_or_record_error_locked(before, "GetRevision before scalar facts"))
+            return fail("source_unavailable", last_error_);
+        result.source_before = revision_token(*before.value);
+        if (*result.source_before != request.source_scope.expected_source)
+            return fail("context_mismatch", "Original Source context no longer matches");
+        if (xsql::vtab_interrupted()) return fail("cancelled", "Scalar function facts read was interrupted");
+        const auto input = function_facts::native_adapter::request(request.native_request);
+        trace_rpc_locked("GetFunctionFacts");
+        result.status = function_facts::Status::Unknown;
+        result.sdk_method_invoked = true;
+        const auto upstream = client_.GetFunctionFacts(input);
+        function_facts::native_adapter::retain(upstream, result);
+        if (result.status != function_facts::Status::Success) {
+            last_error_ = result.code.empty() ? "unknown: scalar function facts SDK outcome" :
+                result.code + ": " + result.message;
+            return false;
+        }
+        if (!function_facts::detail::success_evidence_consistent(result))
+            return fail("invalid_data", "Scalar facts success has contradictory SDK evidence");
+        try {
+            if (!result.report) return fail("invalid_data", "Scalar function facts report is absent");
+            function_facts::detail::validate_report(*result.report, request.native_request);
+        } catch (const std::invalid_argument&) {
+            return fail("invalid_data", "Invalid originating scalar function facts report");
+        } catch (const function_facts::detail::Json::exception&) {
+            return fail("invalid_data", "Invalid scalar function facts report text");
+        }
+        auto after = client_.GetRevision();
+        if (!ok_or_record_error_locked(after, "GetRevision after scalar facts"))
+            return fail("source_unavailable", last_error_);
+        result.source_after = revision_token(*after.value);
+        if (*result.source_after != request.source_scope.expected_source)
+            return fail("context_mismatch", "Source context changed around scalar function facts read");
+        last_error_.clear();
+        return true;
+    }
+
+    bool supports_feature(const std::string& id) const override {
+        std::lock_guard<std::mutex> lock(mu_);
+        return supports_feature_locked(id);
+    }
+    bool supports_feature_locked(const std::string& id) const {
+        if (!ensure_session_open_locked()) return false;
+        if (id == "primary_symbols.point.v1") { last_error_.clear(); return true; }
+        auto capabilities = client_.GetCapabilities();
+        if (!ok_or_record_error_locked(capabilities, "GetCapabilities")) return false;
+        last_error_.clear();
+        return std::any_of(capabilities.value->begin(), capabilities.value->end(), [&](const auto& feature) {
+            return feature.id == id && feature.status == "ready";
+        });
+    }
+    bool read_primary_symbol_at(std::int64_t address, std::vector<model::SymbolRow>& out) const override {
+        out.clear();
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!ensure_session_open_locked()) return false;
+        auto before = client_.GetRevision();
+        if (!ok_or_record_error_locked(before, "GetRevision")) return false;
+        if (!before.value->program_id) { last_error_ = "not_loaded: no active program"; return false; }
+        trace_rpc_locked("GetSymbol");
+        auto result = client_.GetSymbol(to_u64(address));
+        if (!ok_or_record_error_locked(result, "GetSymbol")) return false;
+        if (result.value->symbol) {
+            const auto& symbol = *result.value->symbol;
+            if (symbol.address != to_u64(address) || !symbol.is_primary || symbol.is_external) {
+                last_error_ = "invalid_data: primary symbol identity mismatch"; return false;
+            }
+            out.push_back(map_symbol(symbol));
+        }
+        return verify_metadata_revision_locked(*before.value, out);
+    }
+    bool read_memory_block_at(std::int64_t address, const std::optional<std::string>& space,
+                              std::vector<model::MemoryBlockRow>& out) const override {
+        out.clear();
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!ensure_session_open_locked()) return false;
+        auto active = client_.GetRevision();
+        if (!ok_or_record_error_locked(active, "GetRevision")) return false;
+        if (!active.value->program_id) { last_error_ = "not_loaded: no active program"; return false; }
+        // HttpClient negotiates memory.block_lookup.v1 before sending the
+        // filtered RPC and preserves degraded/no-program and operational errors.
+        libghidra::client::RevisionResponse before;
+        if (!load_program_metadata_locked(before)) return false;
+        trace_rpc_locked("ListMemoryBlocks point");
+        auto result = client_.ListMemoryBlocks(1, 0, libghidra::client::MemoryBlockLookup{to_u64(address), space});
+        if (!ok_or_record_error_locked(result, "ListMemoryBlocks point")) return false;
+        if (result.value->blocks.size() > 1) { last_error_ = "invalid_data: oversized block point response"; return false; }
+        const auto expected_space = space ? space : opened_program_->default_address_space
+            ? std::optional<std::string>(opened_program_->default_address_space->name) : std::nullopt;
+        for (const auto& block : result.value->blocks) {
+            if (!expected_space || !block.address_space || block.address_space->name != *expected_space ||
+                !block.size || block.end_address < block.start_address ||
+                block.end_address - block.start_address != block.size - 1 ||
+                to_u64(address) < block.start_address || to_u64(address) > block.end_address) {
+                last_error_ = "invalid_data: block qualification or containment mismatch"; return false;
+            }
+            model::MemoryBlockRow row;
+            row.start_ea = to_i64(block.start_address); row.end_ea = to_i64(block.start_address + block.size);
+            row.name = block.name; row.block_class = block.is_execute ? "CODE" : "DATA";
+            row.perm = (block.is_read ? 4 : 0) | (block.is_write ? 2 : 0) | (block.is_execute ? 1 : 0);
+            row.bitness = derive_bitness_locked(); row.size = to_i64(block.size);
+            row.is_read = block.is_read; row.is_write = block.is_write; row.is_exec = block.is_execute;
+            row.is_initialized = block.is_initialized; row.address_space = map_space(*block.address_space);
+            out.push_back(std::move(row));
+        }
+        return verify_metadata_revision_locked(before, out);
     }
 
     // Full-table decompilation (ListDecompilations) is the single most expensive
@@ -188,6 +432,109 @@ public:
         return true;
     }
 
+    bool supports_function_scan() const override {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto revision = client_.GetRevision();
+        return revision.ok() && !revision.value->binding_id.empty();
+    }
+    bool supports_expected_source() const override { return supports_function_scan(); }
+    bool may_produce_function_receipts() const override { return true; }
+
+    bool set_expected_source(const std::optional<std::string>& token) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        expected_contexts_.erase(this);
+        if (!token) return true;
+        try {
+            const auto value = xsql::json::parse(*token);
+            if (!value.is_object() || value.size() != 2 ||
+                !value.contains("binding_id") || !value["binding_id"].is_string() ||
+                !value.contains("modification_number") || !value["modification_number"].is_string())
+                throw std::invalid_argument("context");
+            libghidra::client::ExpectedProgramContext expected;
+            expected.binding_id = value["binding_id"].get<std::string>();
+            const auto text = value["modification_number"].get<std::string>();
+            std::uint64_t revision = 0;
+            const auto parsed = std::from_chars(text.data(), text.data() + text.size(), revision);
+            if (expected.binding_id.empty() || text.empty() || parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size())
+                throw std::invalid_argument("context");
+            expected.modification_number = revision;
+            auto current = client_.GetRevision();
+            if (!ok_or_record_error_locked(current, "GetRevision")) return false;
+            if (current.value->binding_id.empty()) {
+                last_error_ = "not_supported: native expected source context unavailable"; return false;
+            }
+            if (current.value->binding_id != expected.binding_id || current.value->modification_number != revision) {
+                last_error_ = "access_conflict: expected source context is stale"; return false;
+            }
+            expected_contexts_.emplace(this, std::move(expected));
+            last_error_.clear(); return true;
+        } catch (...) {
+            last_error_ = "invalid_argument: invalid opaque expected source context";
+            return false;
+        }
+    }
+
+    bool supports_function_entry_pages() const override { return true; }
+
+    bool read_function_page(std::uint64_t start, std::uint64_t end, std::size_t limit,
+                            std::vector<model::FunctionRow>& out) const override {
+        out.clear();
+        std::vector<libghidra::client::FunctionRecord> rows;
+        if (!fetch_function_page(start, end, limit, rows)) return false;
+        out.reserve(rows.size());
+        for (const auto& row : rows) out.push_back(map_function(row));
+        return true;
+    }
+
+    bool read_function_entry_page(std::uint64_t start, std::uint64_t end, std::size_t limit,
+                                 FunctionEntryPage& out) const override {
+        out = {};
+        std::vector<libghidra::client::FunctionRecord> rows;
+        if (!fetch_function_page(start, end, limit, rows)) return false;
+        out.producer = FunctionEntryProducer::native_default_space_entries_v1;
+        out.rows.reserve(rows.size());
+        for (const auto& row : rows)
+            out.rows.push_back({map_function(row), row.entry_address_space_name});
+        return true;
+    }
+
+    // Both projections use exactly one bounded transport read. Preserve the
+    // zero-only guard: GetFunction may otherwise return a containing function.
+    bool fetch_function_page(std::uint64_t start, std::uint64_t end, std::size_t limit,
+                             std::vector<libghidra::client::FunctionRecord>& out) const {
+        out.clear();
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!ensure_session_open_locked()) return false;
+        if (start > end || limit == 0 || limit > 4096) {
+            last_error_ = "invalid_argument: invalid function page bounds or limit";
+            return false;
+        }
+        if (xsql::vtab_interrupted()) { last_error_ = "cancelled"; return false; }
+        if (start == 0 && end == 0) {
+            auto got = client_.GetFunction(0);
+            if (!ok_or_record_error_locked(got, "GetFunction")) return false;
+            if (got.value->function && got.value->function->entry_address == 0)
+                out.push_back(std::move(*got.value->function));
+            last_error_.clear(); return true;
+        }
+        auto listed = client_.ListFunctions(start, end, static_cast<int>(limit), 0);
+        if (!ok_or_record_error_locked(listed, "ListFunctions")) return false;
+        if (listed.value->functions.size() > limit) {
+            last_error_ = "invalid_response: oversized function page"; return false;
+        }
+        std::optional<std::uint64_t> previous;
+        for (const auto& row : listed.value->functions) {
+            if (row.entry_address < start || row.entry_address > end ||
+                (previous && row.entry_address <= *previous)) {
+                last_error_ = "invalid_response: unordered or out-of-range function page";
+                return false;
+            }
+            previous = row.entry_address;
+        }
+        out = std::move(listed.value->functions);
+        last_error_.clear(); return true;
+    }
+
     bool read_leaf_functions(std::vector<model::FunctionRow>& out) const override {
         out.clear();
         std::lock_guard<std::mutex> lock(mu_);
@@ -243,8 +590,10 @@ public:
         out.clear();
         std::lock_guard<std::mutex> lock(mu_);
         if (!ensure_session_open_locked()) return false;
+        libghidra::client::RevisionResponse metadata;
+        if (!load_program_metadata_locked(metadata)) return false;
         int bitness = derive_bitness_locked();
-        return paginate_locked(256, out, [&](int ps, int off, auto& dest, std::size_t& count) {
+        const bool success = paginate_locked(256, out, [&](int ps, int off, auto& dest, std::size_t& count) {
             auto listed = client_.ListMemoryBlocks(ps, off);
             if (!ok_or_record_error_locked(listed, "ListMemoryBlocks")) return false;
             const auto& rows = listed.value->blocks;
@@ -262,18 +611,22 @@ public:
                 mapped.segment_class = row.is_execute ? "CODE" : "DATA";
                 mapped.perm = (row.is_read ? 4 : 0) | (row.is_write ? 2 : 0) | (row.is_execute ? 1 : 0);
                 mapped.bitness = bitness;
+                if (row.address_space) mapped.address_space = map_space(*row.address_space);
                 dest.push_back(std::move(mapped));
             }
             return true;
         });
+        return success && verify_metadata_revision_locked(metadata, out);
     }
 
     bool read_memory_blocks(std::vector<model::MemoryBlockRow>& out) const override {
         out.clear();
         std::lock_guard<std::mutex> lock(mu_);
         if (!ensure_session_open_locked()) return false;
+        libghidra::client::RevisionResponse metadata;
+        if (!load_program_metadata_locked(metadata)) return false;
         int bitness = derive_bitness_locked();
-        return paginate_locked(256, out, [&](int ps, int off, auto& dest, std::size_t& count) {
+        const bool success = paginate_locked(256, out, [&](int ps, int off, auto& dest, std::size_t& count) {
             auto listed = client_.ListMemoryBlocks(ps, off);
             if (!ok_or_record_error_locked(listed, "ListMemoryBlocks")) return false;
             const auto& rows = listed.value->blocks;
@@ -294,10 +647,12 @@ public:
                 mapped.is_write = row.is_write ? 1 : 0;
                 mapped.is_exec = row.is_execute ? 1 : 0;
                 mapped.is_initialized = row.is_initialized ? 1 : 0;
+                if (row.address_space) mapped.address_space = map_space(*row.address_space);
                 dest.push_back(std::move(mapped));
             }
             return true;
         });
+        return success && verify_metadata_revision_locked(metadata, out);
     }
 
     bool read_imports(std::vector<model::ImportRow>& out) const override {
@@ -312,7 +667,12 @@ public:
                 continue;
             }
             model::ImportRow row;
-            row.address = sym.address;
+            // An external symbol's own address is an EXTERNAL-space offset (1..N)
+            // that no memory address equals. SQL reports an import by its slot,
+            // the IAT/GOT pointer the program reads it through -- what IDA calls
+            // the import's address -- so it joins xrefs and the call graph. 0 when
+            // Ghidra records no such pointer.
+            row.address = sym.import_slot;
             row.name = sym.name;
             std::string module = sym.namespace_name.empty() ? "external" : sym.namespace_name;
             // Canonical import module names carry no file extension (idasql/bnsql
@@ -550,44 +910,117 @@ public:
         };
     }
 
+    // A call through an import goes to an external symbol, whose address is an
+    // EXTERNAL-space offset. SQL names such a destination by the import's slot
+    // (its IAT/GOT pointer, imports.addr) and the import's name; it is in no
+    // function of this program, so dst_func_addr is 0. Every call-edge reader
+    // applies this, which is what keeps the bounded paths row-equal to the full
+    // scan.
+    struct ExternalTarget {
+        std::int64_t slot = 0;
+        std::string name;
+    };
+    using ExternalTargets = std::unordered_map<std::uint64_t, ExternalTarget>;
+
+    // The imports by EXTERNAL-space offset. The host lists external symbols only
+    // in a full-range symbol scan, so this reads them once per program revision
+    // (identity + modification number) and keeps the map.
+    bool external_targets_locked(std::shared_ptr<const ExternalTargets>& out) const {
+        trace_rpc_locked("GetRevision");
+        auto rev = client_.GetRevision();
+        if (!ok_or_record_error_locked(rev, "GetRevision")) return false;
+        const std::string key = program_identity_key(*rev.value) + '\x1f' +
+                                std::to_string(rev.value->modification_number);
+        if (external_targets_ && external_targets_key_ == key) {
+            out = external_targets_;
+            last_error_.clear();
+            return true;
+        }
+        std::vector<libghidra::client::SymbolRecord> symbols;
+        if (!paginate_locked(4096, symbols, [&](int ps, int off, auto& dest, std::size_t& count) {
+                auto listed = client_.ListSymbols(kAllAddressesMin, kAllAddressesMax, ps, off);
+                if (!ok_or_record_error_locked(listed, "ListSymbols")) return false;
+                const auto& rows = listed.value->symbols;
+                count = rows.size();
+                for (const auto& row : rows) {
+                    if (row.is_external) dest.push_back(row);
+                }
+                return true;
+            })) {
+            return false;
+        }
+        auto built = std::make_shared<ExternalTargets>();
+        for (const auto& s : symbols) {
+            (*built)[s.address] = ExternalTarget{to_i64(s.import_slot_address), s.name};
+        }
+        external_targets_ = std::move(built);
+        external_targets_key_ = key;
+        out = external_targets_;
+        last_error_.clear();
+        return true;
+    }
+
+    // The destination of a call through an import (see ExternalTarget).
+    static void set_external_destination(const libghidra::client::XrefRecord& xref,
+                                         const ExternalTargets& externals,
+                                         model::CallEdgeRow& edge) {
+        edge.dst_func_addr = 0;
+        auto it = externals.find(xref.to_address);
+        if (it != externals.end()) {
+            edge.dst_addr = it->second.slot;
+            edge.dst_func_name = it->second.name;
+        } else {
+            edge.dst_addr = 0;
+            edge.dst_func_name = xref.to_function_name;
+        }
+    }
+
     bool read_call_edges(std::vector<model::CallEdgeRow>& out) const override {
         out.clear();
         std::vector<model::FunctionRow> functions;
-        std::vector<model::XrefRow> xrefs;
-        if (!read_functions(functions) || !read_xrefs(xrefs)) {
+        if (!read_functions(functions)) {
             return false;
+        }
+        std::vector<libghidra::client::XrefRecord> xrefs;
+        std::shared_ptr<const ExternalTargets> externals;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!ensure_session_open_locked()) return false;
+            if (!list_all_xrefs_locked(xrefs)) return false;
+            // The import map only when a call goes through an import.
+            if (std::any_of(xrefs.begin(), xrefs.end(), [](const auto& x) {
+                    return x.is_external && is_call_ref(x.ref_type);
+                }) &&
+                !external_targets_locked(externals)) {
+                return false;
+            }
         }
 
         auto find_owner = make_owner_resolver(functions);
-        auto is_call_like = [](const std::string& kind) {
-            std::string lowered = kind;
-            std::transform(lowered.begin(), lowered.end(), lowered.begin(), [](unsigned char c) {
-                return static_cast<char>(std::tolower(c));
-            });
-            return lowered.find("call") != std::string::npos;
+        auto name_of = [&](std::int64_t entry) -> std::string {
+            auto it = std::lower_bound(functions.begin(), functions.end(), entry,
+                [](const model::FunctionRow& fn, std::int64_t addr) { return fn.address < addr; });
+            return it != functions.end() && it->address == entry ? it->name : std::string();
         };
 
         out.reserve(xrefs.size());
         for (const auto& xref : xrefs) {
-            if (!is_call_like(xref.kind)) {
+            // A call to a stack or register destination names no program address.
+            if (!is_call_ref(xref.ref_type) || !(xref.is_memory || xref.is_external)) {
                 continue;
             }
             model::CallEdgeRow row;
-            row.src_func_addr = find_owner(xref.from_ea);
-            auto src_it = std::lower_bound(functions.begin(), functions.end(), row.src_func_addr,
-                [](const model::FunctionRow& fn, std::int64_t addr) { return fn.address < addr; });
-            if (src_it != functions.end() && src_it->address == row.src_func_addr) {
-                row.src_func_name = src_it->name;
+            row.call_site = to_i64(xref.from_address);
+            row.src_func_addr = find_owner(row.call_site);
+            row.src_func_name = name_of(row.src_func_addr);
+            if (xref.is_external) {
+                set_external_destination(xref, *externals, row);
+            } else {
+                row.dst_addr = to_i64(xref.to_address);
+                row.dst_func_addr = find_owner(row.dst_addr);
+                row.dst_func_name = name_of(row.dst_func_addr);
             }
-            row.call_site = xref.from_ea;
-            row.dst_addr = xref.to_ea;
-            row.dst_func_addr = find_owner(xref.to_ea);
-            auto dst_it = std::lower_bound(functions.begin(), functions.end(), row.dst_func_addr,
-                [](const model::FunctionRow& fn, std::int64_t addr) { return fn.address < addr; });
-            if (dst_it != functions.end() && dst_it->address == row.dst_func_addr) {
-                row.dst_func_name = dst_it->name;
-            }
-            row.kind = xref.kind;
+            row.kind = xref.ref_type;
             out.push_back(std::move(row));
         }
         return true;
@@ -682,17 +1115,21 @@ public:
             }
         }
 
-        auto is_call_like = [](const std::string& kind) {
-            std::string lowered = kind;
-            std::transform(lowered.begin(), lowered.end(), lowered.begin(), [](unsigned char c) {
-                return static_cast<char>(std::tolower(c));
-            });
-            return lowered.find("call") != std::string::npos;
-        };
+        std::shared_ptr<const ExternalTargets> externals;
+        if (std::any_of(xrefs.begin(), xrefs.end(), [](const auto& x) {
+                return x.is_external && is_call_ref(x.ref_type);
+            })) {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!external_targets_locked(externals)) {
+                out.clear();
+                return false;
+            }
+        }
 
         out.reserve(xrefs.size());
         for (const auto& xref : xrefs) {
-            if (!is_call_like(xref.ref_type)) {
+            // A call to a stack or register destination names no program address.
+            if (!is_call_ref(xref.ref_type) || !(xref.is_memory || xref.is_external)) {
                 continue;
             }
             model::CallEdgeRow edge;
@@ -701,9 +1138,15 @@ public:
                 ? xref.from_function_name : source_function.name;
             edge.call_site = to_i64(xref.from_address);
             edge.dst_addr = to_i64(xref.to_address);
-            // KNOWN DIVERGENCE from the full-scan path, for destinations that
-            // are NOT inside a function (imports, PLT/thunk stubs, unresolved
-            // indirect targets).
+            edge.kind = xref.ref_type;
+            if (xref.is_external) {
+                set_external_destination(xref, *externals, edge);
+                out.push_back(std::move(edge));
+                continue;
+            }
+            // KNOWN DIVERGENCE from the full-scan path, for memory destinations
+            // that are NOT inside a function (PLT/thunk stubs without a
+            // function, unresolved indirect targets). Imports are handled above.
             //
             // The full scan derives ownership with find_owner(), which returns
             // 0 when nothing contains the address. This bounded path cannot:
@@ -726,7 +1169,6 @@ public:
             edge.dst_func_addr =
                 xref.to_function_address != 0 ? to_i64(xref.to_function_address) : 0;
             edge.dst_func_name = xref.to_function_name;
-            edge.kind = xref.ref_type;
             out.push_back(std::move(edge));
         }
         return true;
@@ -767,17 +1209,9 @@ public:
             }
         }
 
-        auto is_call_like = [](const std::string& kind) {
-            std::string lowered = kind;
-            std::transform(lowered.begin(), lowered.end(), lowered.begin(), [](unsigned char c) {
-                return static_cast<char>(std::tolower(c));
-            });
-            return lowered.find("call") != std::string::npos;
-        };
-
         out.reserve(xrefs.size());
         for (const auto& xref : xrefs) {
-            if (!is_call_like(xref.ref_type)) {
+            if (!is_call_ref(xref.ref_type)) {
                 continue;
             }
             model::CallEdgeRow edge;
@@ -844,19 +1278,45 @@ public:
                 out.clear();
                 return false;
             }
+            // An import slot is also the destination of every call through its
+            // import (set_external_destination): those references go to the
+            // external symbol, so list them by its EXTERNAL-space offset.
+            std::shared_ptr<const ExternalTargets> externals;
+            if (!external_targets_locked(externals)) {
+                out.clear();
+                return false;
+            }
+            for (const auto& [offset, ext] : *externals) {
+                if (address == 0 || ext.slot != address) continue;
+                std::vector<libghidra::client::XrefRecord> through;
+                if (!paginate_locked(4096, through,
+                        [&](int page_size, int page_offset, auto& dest, std::size_t& count) {
+                            auto listed = client_.ListXrefsToExternal(offset, page_size, page_offset);
+                            if (!ok_or_record_error_locked(listed, "ListXrefsToExternal")) return false;
+                            const auto& rows = listed.value->xrefs;
+                            count = rows.size();
+                            dest.insert(dest.end(), rows.begin(), rows.end());
+                            return true;
+                        })) {
+                    out.clear();
+                    return false;
+                }
+                for (const auto& xref : through) {
+                    if (!is_call_ref(xref.ref_type)) continue;
+                    model::CallEdgeRow edge;
+                    edge.src_func_addr = to_i64(xref.from_function_address);
+                    edge.src_func_name = xref.from_function_name;
+                    edge.call_site = to_i64(xref.from_address);
+                    edge.kind = xref.ref_type;
+                    set_external_destination(xref, *externals, edge);
+                    out.push_back(std::move(edge));
+                }
+            }
         }
 
-        auto is_call_like = [](const std::string& kind) {
-            std::string lowered = kind;
-            std::transform(lowered.begin(), lowered.end(), lowered.begin(), [](unsigned char c) {
-                return static_cast<char>(std::tolower(c));
-            });
-            return lowered.find("call") != std::string::npos;
-        };
-
-        out.reserve(xrefs.size());
+        out.reserve(out.size() + xrefs.size());
         for (const auto& xref : xrefs) {
-            if (!is_call_like(xref.ref_type)) {
+            if (!is_call_ref(xref.ref_type) || !xref.is_memory) {
                 continue;
             }
             model::CallEdgeRow edge;
@@ -2264,10 +2724,59 @@ public:
         });
     }
 
+    // A reference whose destination is a program (memory) address. Ghidra also
+    // records references to stack and register variables and to external
+    // symbols, whose destinations are offsets in other address spaces (stack 8,
+    // EXTERNAL 7) that the integer address columns cannot tell from memory
+    // addresses. xrefs keeps memory destinations only, as IDA's do: a call or
+    // jump through an import is already a READ of its IAT/GOT slot from the same
+    // instruction, and the import itself is in `imports`.
+    static bool is_program_xref(const libghidra::client::XrefRecord& row) {
+        return row.is_memory;
+    }
+
+    static model::XrefRow map_xref(const libghidra::client::XrefRecord& row) {
+        model::XrefRow mapped;
+        mapped.from_ea = to_i64(row.from_address);
+        mapped.to_ea = to_i64(row.to_address);
+        mapped.kind = row.ref_type;
+        mapped.is_code = row.is_flow ? 1 : 0;
+        // Ghidra partitions every RefType into exactly two final families:
+        // DataRefType (isData()==true) and FlowType (isFlow()==true); RefType is
+        // abstract, so isData() == !isFlow() for every reference. is_code already
+        // carries isFlow(), so is_data is simply its complement. (Do NOT derive it
+        // from is_memory == Reference.isMemoryReference(): that is address-space
+        // dependent, not a data/flow distinction.)
+        mapped.is_data = row.is_flow ? 0 : 1;
+        return mapped;
+    }
+
+    static bool is_call_ref(const std::string& kind) {
+        std::string lowered = kind;
+        std::transform(lowered.begin(), lowered.end(), lowered.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        return lowered.find("call") != std::string::npos;
+    }
+
     bool read_xrefs(std::vector<model::XrefRow>& out) const override {
         out.clear();
-        std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) return false;
+        std::vector<libghidra::client::XrefRecord> rows;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!ensure_session_open_locked()) return false;
+            if (!list_all_xrefs_locked(rows)) return false;
+        }
+        out.reserve(rows.size());
+        for (const auto& row : rows) {
+            if (is_program_xref(row)) out.push_back(map_xref(row));
+        }
+        return true;
+    }
+
+    // Every reference the host lists, every address space included.
+    bool list_all_xrefs_locked(std::vector<libghidra::client::XrefRecord>& out) const {
+        out.clear();
         // ListXrefs' host-side offset is also implemented by rescanning from the
         // beginning. Cursor on the source address and use offset only when a page
         // splits the references emitted by one instruction. This changes a full
@@ -2288,24 +2797,7 @@ public:
             }
             const auto& rows = listed.value->xrefs;
             if (rows.empty()) break;
-            out.reserve(out.size() + rows.size());
-            for (const auto& row : rows) {
-                model::XrefRow mapped;
-                mapped.from_ea = to_i64(row.from_address);
-                mapped.to_ea = to_i64(row.to_address);
-                mapped.kind = row.ref_type;
-                mapped.is_code = row.is_flow ? 1 : 0;
-                // Ghidra partitions every RefType into exactly two final families:
-                // DataRefType (isData()==true) and FlowType (isFlow()==true); RefType is
-                // abstract, so isData() == !isFlow() for every reference. is_code already
-                // carries isFlow(), so is_data is simply its complement. (Do NOT derive it
-                // from is_memory == Reference.isMemoryReference(): that is address-space
-                // dependent — a stack/register DATA ref has isData()==true but
-                // isMemoryReference()==false, so `is_memory && !is_flow` wrongly drops it
-                // from BOTH is_data and is_code.)
-                mapped.is_data = row.is_flow ? 0 : 1;
-                out.push_back(std::move(mapped));
-            }
+            out.insert(out.end(), rows.begin(), rows.end());
             if (rows.size() < static_cast<std::size_t>(page_size)) break;
 
             const std::uint64_t last = rows.back().from_address;
@@ -2341,13 +2833,7 @@ public:
                 count = rows.size();
                 dest.reserve(dest.size() + count);
                 for (const auto& row : rows) {
-                    model::XrefRow mapped;
-                    mapped.from_ea = to_i64(row.from_address);
-                    mapped.to_ea = to_i64(row.to_address);
-                    mapped.kind = row.ref_type;
-                    mapped.is_code = row.is_flow ? 1 : 0;
-                    mapped.is_data = row.is_flow ? 0 : 1;
-                    dest.push_back(std::move(mapped));
+                    if (is_program_xref(row)) dest.push_back(map_xref(row));
                 }
                 return true;
             });
@@ -2368,13 +2854,7 @@ public:
                 count = rows.size();
                 dest.reserve(dest.size() + count);
                 for (const auto& row : rows) {
-                    model::XrefRow mapped;
-                    mapped.from_ea = to_i64(row.from_address);
-                    mapped.to_ea = to_i64(row.to_address);
-                    mapped.kind = row.ref_type;
-                    mapped.is_code = row.is_flow ? 1 : 0;
-                    mapped.is_data = row.is_flow ? 0 : 1;
-                    dest.push_back(std::move(mapped));
+                    if (is_program_xref(row)) dest.push_back(map_xref(row));
                 }
                 return true;
             });
@@ -2399,13 +2879,7 @@ public:
                 count = rows.size();
                 dest.reserve(dest.size() + count);
                 for (const auto& row : rows) {
-                    model::XrefRow mapped;
-                    mapped.from_ea = to_i64(row.from_address);
-                    mapped.to_ea = to_i64(row.to_address);
-                    mapped.kind = row.ref_type;
-                    mapped.is_code = row.is_flow ? 1 : 0;
-                    mapped.is_data = row.is_flow ? 0 : 1;
-                    dest.push_back(std::move(mapped));
+                    if (is_program_xref(row)) dest.push_back(map_xref(row));
                 }
                 return true;
             });
@@ -2418,6 +2892,8 @@ public:
             return false;
         }
 
+        libghidra::client::RevisionResponse observed;
+        if (!load_program_metadata_locked(observed)) return false;
         auto status = client_.GetStatus();
         if (!ok_or_record_error_locked(status, "GetStatus")) {
             return false;
@@ -2425,60 +2901,31 @@ public:
         out.tool_name = status.value->service_name.empty() ? "libghidra" : status.value->service_name;
         out.analysis_id = std::string("libghidra:") + status.value->host_mode;
         out.is_headless = status.value->host_mode == "headless" ? 1 : 0;
-        out.revision = to_i64(status.value->modification_number);
-
-        std::string current_program_path;
-        auto rev = client_.GetRevision();
-        if (rev.ok()) {
-            out.revision = to_i64(rev.value->modification_number);
-            current_program_path = rev.value->program_path;
-        }
-
-        // Host-managed / bare-connect / attached-GUI mode never issued a
-        // path-bearing OpenProgram (should_open_program_locked() is false, so
-        // ensure_session_open_locked() is a no-op), leaving opened_program_ empty.
-        // Without this, the program metadata below falls through to zero/blank
-        // defaults (image_base=0x0, has_entry_point=false, empty language_id/
-        // compiler_spec, and the language-derived processor/bits/endianness get
-        // dropped with it). A blank OpenProgramRequest is a metadata-only
-        // "describe current program" on the host (no open/close/analyze side
-        // effects) — the same recovery refresh_program_metadata_locked() uses.
-        // Cache it so repeat reads skip the RPC; a host-side switch re-describes
-        // via the freshness token. On failure leave the cache empty and fall
-        // through to the honest generic fallback below.
-        if (!opened_program_.has_value()) {
-            libghidra::client::OpenProgramRequest describe_req;  // all fields blank/default
-            auto described = client_.OpenProgram(describe_req);
-            if (described.ok() && !described.value->program_name.empty()) {
-                opened_program_ = *described.value;
-            }
-        }
-
-        if (opened_program_.has_value()) {
-            out.program_name = opened_program_->program_name;
-            out.language_id = opened_program_->language_id;
-            out.compiler_spec = opened_program_->compiler_spec;
-            out.image_base = to_i64(opened_program_->image_base);
-            out.md5 = opened_program_->md5;
-            out.sha256 = opened_program_->sha256;
-            out.executable_format = opened_program_->executable_format;
-            out.entry_point = to_i64(opened_program_->entry_point);
-            out.has_entry_point = opened_program_->has_entry_point;
-        } else {
-            // The launch path names a *previous* program once a switch has been
-            // observed — degrade to the generic name rather than a stale path.
-            out.program_name = (options_.program_path.empty() || program_identity_switched_)
-                ? "active-program"
-                : options_.program_path;
-        }
-        if (!current_program_path.empty()) {
-            out.program_path = current_program_path;
-        } else if (!program_identity_switched_ && !options_.program_path.empty()) {
-            out.program_path = options_.program_path;
-        } else {
-            // After a host-side switch the launch option names the *previous*
-            // program; the refreshed program name is the only current source.
-            out.program_path = out.program_name;
+        out.revision = to_i64(observed.modification_number);
+        out.program_id = std::to_string(observed.program_id);
+        out.binding_id = observed.binding_id;
+        out.program_path = observed.program_path;
+        out.program_name = opened_program_->program_name;
+        out.language_id = opened_program_->language_id;
+        out.compiler_spec = opened_program_->compiler_spec;
+        out.image_base = to_i64(opened_program_->image_base);
+        out.md5 = opened_program_->md5;
+        out.sha256 = opened_program_->sha256;
+        out.executable_format = opened_program_->executable_format;
+        out.entry_point = to_i64(opened_program_->entry_point);
+        out.has_entry_point = opened_program_->has_entry_point;
+        out.pointer_size_bytes = opened_program_->pointer_size_bytes;
+        out.language_size_bits = opened_program_->language_size_bits;
+        out.processor = opened_program_->processor;
+        out.endianness = opened_program_->endianness;
+        if (opened_program_->default_address_space)
+            out.default_address_space = map_space(*opened_program_->default_address_space);
+        auto after = client_.GetRevision();
+        if (!ok_or_record_error_locked(after, "GetRevision")) { out = {}; return false; }
+        if (revision_token(observed) != revision_token(*after.value)) {
+            opened_program_.reset(); metadata_revision_.reset(); out = {};
+            last_error_ = "source_context_changed: source changed during program metadata read";
+            return false;
         }
         last_error_.clear();
         return true;
@@ -2487,31 +2934,189 @@ public:
     // Identity fields only: modification_number / file_version move on saves
     // and edits, not on program switches, so they stay out of the key.
     static std::string program_identity_key(const libghidra::client::RevisionResponse& rev) {
-        return std::to_string(rev.program_id) + '\x1f' + rev.program_path + '\x1f' + rev.file_id;
+        return std::to_string(rev.program_id) + '\x1f' + rev.program_path + '\x1f' + rev.file_id + '\x1f' + rev.binding_id;
     }
 
-    // Re-describe the currently open program after the host switched programs.
-    // A blank OpenProgramRequest is a metadata-only "describe current program"
-    // on the host (no open/close/analyze side effects), so this never flips the
-    // host back to the originally configured program.
-    void refresh_program_metadata_locked() const {
-        if (!opened_program_.has_value()) {
-            return;  // nothing cached to go stale (host-managed program mode)
+    static SourceFreshnessToken revision_token(const libghidra::client::RevisionResponse& rev) {
+        return {std::to_string(rev.program_id), to_i64(rev.modification_number), rev.program_path,
+                rev.file_id, rev.file_version, rev.file_last_modified_time, rev.binding_id};
+    }
+
+    bool load_program_metadata_locked(libghidra::client::RevisionResponse& observed) const {
+        auto before = client_.GetRevision();
+        if (!ok_or_record_error_locked(before, "GetRevision")) {
+            opened_program_.reset(); metadata_revision_.reset(); return false;
         }
-        libghidra::client::OpenProgramRequest req;  // all fields blank/default
-        auto described = client_.OpenProgram(req);
-        if (described.ok() && !described.value->program_name.empty()) {
-            opened_program_ = *described.value;
-        } else {
-            // Never keep stale metadata: degrade to the generic fallback until
-            // the next successful describe.
-            opened_program_.reset();
+        observed = *before.value;
+        if (observed.program_id == 0) {
+            opened_program_.reset(); metadata_revision_.reset(); program_identity_switched_ = true;
+            last_error_ = "not_loaded: no active program for metadata"; return false;
         }
+        const auto token = revision_token(observed);
+        if (opened_program_ && metadata_revision_ && *metadata_revision_ == token) return true;
+        opened_program_.reset(); metadata_revision_.reset();
+        libghidra::client::OpenProgramRequest request; // Remote metadata-only describe; never an old launch path.
+        auto described = client_.OpenProgram(request);
+        if (!ok_or_record_error_locked(described, "OpenProgram describe")) return false;
+        if (described.value->program_name.empty()) {
+            last_error_ = "not_loaded: active program description unavailable"; return false;
+        }
+        auto after = client_.GetRevision();
+        if (!ok_or_record_error_locked(after, "GetRevision")) return false;
+        if (token != revision_token(*after.value)) {
+            last_error_ = "source_context_changed: source changed during program description"; return false;
+        }
+        opened_program_ = *described.value;
+        metadata_revision_ = token;
+        return true;
+    }
+    template<class Row>
+    bool verify_metadata_revision_locked(const libghidra::client::RevisionResponse& before,
+                                         std::vector<Row>& rows) const {
+        auto after = client_.GetRevision();
+        if (!ok_or_record_error_locked(after, "GetRevision")) { rows.clear(); return false; }
+        if (revision_token(before) != revision_token(*after.value)) {
+            rows.clear(); opened_program_.reset(); metadata_revision_.reset();
+            last_error_ = "source_context_changed: source changed during qualified memory read";
+            return false;
+        }
+        last_error_.clear();
+        return true;
+    }
+
+    std::string transport_url() const override {
+        return options_.base_url;
+    }
+
+    bool read_ui_context(model::UiContextSnapshot& out) const override {
+        out = {};
+        std::lock_guard<std::mutex> lock(mu_);
+        auto rpc = client_.GetUiContext();
+        if (!rpc.ok()) {
+            out.available = false;
+            out.source = "headless";
+            out.error = rpc.status.message;
+            return false;
+        }
+        const auto& src = *rpc.value;
+        out.available = src.available;
+        out.source = src.source.empty() ? (src.available ? "gui" : "headless") : src.source;
+        out.timestamp_ms = src.timestamp_ms;
+        out.sequence = src.sequence;
+        out.error = src.error;
+        auto map_view = [](const libghidra::client::UiViewInfo& v) {
+            model::UiViewSnapshot m;
+            m.name = v.name;
+            m.title = v.title;
+            m.sub_title = v.sub_title;
+            m.owner = v.owner;
+            m.category = v.category;
+            m.is_address = v.is_address;
+            m.is_decompiler = v.is_decompiler;
+            m.is_chooser_like = v.is_chooser_like;
+            m.visible = v.visible;
+            m.is_focused = v.is_focused;
+            return m;
+        };
+        auto map_range = [](const libghidra::client::UiRange& r) {
+            model::UiRangeSnapshot m;
+            m.has_range = r.has_range;
+            m.start = r.start;
+            m.end = r.end;
+            m.range_count = r.range_count;
+            m.byte_count = r.byte_count;
+            m.preview_lines = r.preview_lines;
+            m.text = r.text;
+            return m;
+        };
+        if (src.focused_view) {
+            out.focused_view = map_view(*src.focused_view);
+        }
+        out.open_views.reserve(src.open_views.size());
+        for (const auto& v : src.open_views) {
+            out.open_views.push_back(map_view(v));
+        }
+        out.code_context.has_address = src.code_context.has_address;
+        out.code_context.addr = src.code_context.addr;
+        out.code_context.address_space = src.code_context.address_space;
+        out.code_context.location_kind = src.code_context.location_kind;
+        out.code_context.source = src.code_context.source;
+        if (src.code_context.function) {
+            model::UiFunctionSnapshot fn;
+            fn.name = src.code_context.function->name;
+            fn.start = src.code_context.function->start;
+            fn.end = src.code_context.function->end;
+            fn.size = src.code_context.function->size;
+            out.code_context.function = std::move(fn);
+        }
+        if (src.code_context.block) {
+            model::UiBlockSnapshot blk;
+            blk.name = src.code_context.block->name;
+            blk.start = src.code_context.block->start;
+            blk.end = src.code_context.block->end;
+            out.code_context.block = std::move(blk);
+        }
+        if (src.code_context.decompiler) {
+            model::UiDecompilerSnapshot dc;
+            dc.line_number = src.code_context.decompiler->line_number;
+            dc.char_pos = src.code_context.decompiler->char_pos;
+            dc.token_text = src.code_context.decompiler->token_text;
+            dc.selected_text = src.code_context.decompiler->selected_text;
+            dc.highlighted_text = src.code_context.decompiler->highlighted_text;
+            dc.has_function_entry = src.code_context.decompiler->has_function_entry;
+            dc.function_entry = src.code_context.decompiler->function_entry;
+            out.code_context.decompiler = std::move(dc);
+        }
+        out.selection = map_range(src.selection);
+        out.highlight = map_range(src.highlight);
+        if (src.program) {
+            model::UiProgramSnapshot p;
+            p.project_path = src.program->project_path;
+            p.project_name = src.program->project_name;
+            p.program_path = src.program->program_path;
+            p.program_name = src.program->program_name;
+            p.sha256 = src.program->sha256;
+            p.has_image_base = src.program->has_image_base;
+            p.image_base = src.program->image_base;
+            out.program = std::move(p);
+        }
+        last_error_.clear();
+        return true;
+    }
+
+    bool navigate_ui(const model::UiNavigationRequest& req,
+                     model::UiNavigationResult& out) override {
+        out = {};
+        std::lock_guard<std::mutex> lock(mu_);
+        libghidra::client::NavigateUiRequest wire;
+        wire.target_kind = req.target_kind;
+        wire.has_addr = req.has_addr;
+        wire.addr = req.addr;
+        wire.address_space = req.address_space;
+        wire.name = req.name;
+        wire.view = req.view;
+        wire.bring_to_front = req.bring_to_front;
+        wire.has_selection = req.has_selection;
+        wire.selection_start = req.selection_start;
+        wire.selection_end = req.selection_end;
+        auto rpc = client_.NavigateUi(wire);
+        if (!ok_or_record_error_locked(rpc, "NavigateUi")) {
+            out.diagnostic = last_error_;
+            return false;
+        }
+        out.navigated = rpc.value->navigated;
+        out.resolved_view = rpc.value->resolved_view;
+        out.has_addr = rpc.value->has_addr;
+        out.resolved_addr = rpc.value->resolved_addr;
+        out.diagnostic = rpc.value->diagnostic;
+        last_error_.clear();
+        return out.navigated;
     }
 
     bool read_freshness_token(SourceFreshnessToken& out) const override {
         out = {};
         std::lock_guard<std::mutex> lock(mu_);
+        annotation_binding_.reset();
         if (!ensure_session_open_locked()) {
             return false;
         }
@@ -2527,20 +3132,15 @@ public:
         const std::string identity = program_identity_key(*rev.value);
         if (!last_program_identity_.empty() && identity != last_program_identity_) {
             program_identity_switched_ = true;
-            refresh_program_metadata_locked();
+            opened_program_.reset(); metadata_revision_.reset();
         }
         last_program_identity_ = identity;
-        out.program_id = std::to_string(rev.value->program_id);
-        out.modification_number = to_i64(rev.value->modification_number);
-        out.program_path = rev.value->program_path;
-        out.file_id = rev.value->file_id;
-        out.file_version = rev.value->file_version;
-        out.file_last_modified_time = rev.value->file_last_modified_time;
-        if (out.program_path.empty() && !program_identity_switched_) {
-            // Launch-option fallback is valid only while the originally opened
-            // program is still current (see program_identity_switched_).
-            out.program_path = options_.program_path;
+        out = revision_token(*rev.value);
+        if (!metadata_revision_ || *metadata_revision_ != out) {
+            opened_program_.reset(); metadata_revision_.reset();
         }
+        if (out.program_id != "0" && !out.program_id.empty() && !out.binding_id.empty())
+            annotation_binding_.emplace(out);
         last_error_.clear();
         return true;
     }
@@ -2601,20 +3201,51 @@ public:
         return false;
     }
 
-    bool rename_function(std::int64_t address, const std::string& new_name) override {
+    bool rename_function(std::int64_t address, const std::string& name) override {
+        // Other writable function-name tables use this bool surface. A guarded
+        // call must retain its originating acknowledgment just like funcs.name.
+        const bool guarded=expected_contexts_.contains(this);
+        if(guarded && !MutationReceiptSink::reserve(this,name))return false;
+        model::FunctionRenameResult result;
+        if(!rename_function_with_result(address,name,result))return false;
+        return !guarded || MutationReceiptSink::publish(this,result);
+    }
+    bool rename_function_with_result(std::int64_t address, const std::string& name,
+                                     model::FunctionRenameResult& result) override {
+        result = {};
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
-            return false;
-        }
+        if (!ensure_writable_session_open_locked(true)) return false;
         trace_rpc_locked("RenameFunction");
-        auto renamed = client_.RenameFunction(to_u64(address), new_name);
-        return ok_or_record_error_locked(renamed, "RenameFunction");
+        const auto found = expected_contexts_.find(this);
+        const auto expected = found == expected_contexts_.end()
+            ? std::optional<libghidra::client::ExpectedProgramContext>{}
+            : std::optional<libghidra::client::ExpectedProgramContext>{found->second};
+        if (expected) {
+            const bool entry_set=supports_feature_locked("functions.rename.entry_set.v1");
+            if(!entry_set && !last_error_.empty())return false;
+            MutationReceiptSink::observe_expected_context(this,expected->binding_id,*expected->modification_number,entry_set);
+        }
+        auto renamed = client_.RenameFunction(to_u64(address), name, expected);
+        if (!ok_or_record_error_locked(renamed, "RenameFunction")) return false;
+        if (!renamed.value->renamed) { last_error_ = "RenameFunction: native mutation was not acknowledged"; return false; }
+        result.canonical_name = renamed.value->name;
+        if (renamed.value->receipt) {
+            const auto& receipt = *renamed.value->receipt;
+            if (!expected || !receipt.effect_context.modification_number || receipt.effect_context.binding_id.empty() ||
+                receipt.effect_context.binding_id != expected->binding_id || receipt.entry_address != to_u64(address) || receipt.address_space_name.empty()) {
+                last_error_ = "mutation_acknowledged: invalid native receipt"; return false;
+            }
+            result.receipt = model::FunctionMutationReceipt{receipt.effect_context.binding_id,
+                *receipt.effect_context.modification_number, receipt.subject_symbol_id,
+                receipt.entry_address, receipt.address_space_name};
+        }
+        last_error_.clear(); return true;
     }
 
     bool rename_symbol(
         std::int64_t address, const std::string& old_name, const std::string& new_name) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         // old_name picks exactly one symbol at the address, so a secondary
@@ -2625,7 +3256,7 @@ public:
 
     bool delete_symbol(std::int64_t address, const std::string& name) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto deleted = client_.DeleteSymbol(to_u64(address), name);
@@ -2634,7 +3265,7 @@ public:
 
     bool rename_data_item(std::int64_t address, const std::string& new_name) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto renamed = client_.RenameDataItem(to_u64(address), new_name);
@@ -2643,7 +3274,7 @@ public:
 
     bool set_data_item_type(std::int64_t address, const std::string& new_type) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto updated = client_.ApplyDataType(to_u64(address), new_type);
@@ -2652,7 +3283,7 @@ public:
 
     bool delete_data_item(std::int64_t address) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto deleted = client_.DeleteDataItem(to_u64(address));
@@ -2661,7 +3292,7 @@ public:
 
     bool create_symbol(std::int64_t address, const std::string& name) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         // A new label beside whatever the address has; never a rename.
@@ -2671,7 +3302,7 @@ public:
 
     bool create_data_item(std::int64_t address, const std::string& data_type, const std::string& name) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto applied = client_.ApplyDataType(to_u64(address), data_type);
@@ -2689,7 +3320,7 @@ public:
 
     bool write_byte(std::int64_t address, std::uint8_t value) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto written = client_.WriteBytes(to_u64(address), {value});
@@ -2698,7 +3329,7 @@ public:
 
     bool set_comment(std::int64_t address, const std::string& comment, bool repeatable) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto set = client_.SetComment(
@@ -2710,7 +3341,7 @@ public:
 
     bool delete_comment(std::int64_t address, bool repeatable) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto deleted = client_.DeleteComment(
@@ -2721,7 +3352,7 @@ public:
 
     bool set_comment_by_kind(std::int64_t address, const std::string& comment, const std::string& kind) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto set = client_.SetComment(to_u64(address), string_to_comment_kind(kind), comment);
@@ -2730,7 +3361,7 @@ public:
 
     bool delete_comment_by_kind(std::int64_t address, const std::string& kind) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto deleted = client_.DeleteComment(to_u64(address), string_to_comment_kind(kind));
@@ -2739,7 +3370,7 @@ public:
 
     bool set_function_signature(std::int64_t owner_addr, const std::string& prototype) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         trace_rpc_locked("SetFunctionSignature");
@@ -2750,7 +3381,7 @@ public:
     bool create_memory_block(std::int64_t start_address, std::int64_t end_address,
                              const std::string& name, int perm, bool initialized) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         // end_address is exclusive and modulo 2^64 (0 ends at 0xFFFFFFFFFFFFFFFF).
@@ -2776,7 +3407,7 @@ public:
 
     bool remove_memory_block(std::int64_t address) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         trace_rpc_locked("RemoveMemoryBlock");
@@ -2786,7 +3417,7 @@ public:
 
     bool move_memory_block(std::int64_t address, std::int64_t new_start_address) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         trace_rpc_locked("MoveMemoryBlock");
@@ -2798,7 +3429,7 @@ public:
                                      const std::optional<int>& perm,
                                      const std::optional<std::int64_t>& end_address) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         libghidra::client::SetMemoryBlockAttributesSpec spec;
@@ -2828,7 +3459,7 @@ public:
 
     bool rename_function_param(std::int64_t func_addr, std::int64_t ordinal, const std::string& new_name) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto updated = client_.RenameFunctionParameter(to_u64(func_addr), static_cast<int>(ordinal), new_name);
@@ -2840,7 +3471,7 @@ public:
         std::int64_t ordinal,
         const std::string& new_type) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto updated = client_.SetFunctionParameterType(to_u64(func_addr), static_cast<int>(ordinal), new_type);
@@ -2852,7 +3483,7 @@ public:
         const std::string& local_id,
         const std::string& new_name) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto updated = client_.RenameFunctionLocal(to_u64(func_addr), local_id, new_name);
@@ -2864,7 +3495,7 @@ public:
         const std::string& local_id,
         const std::string& new_type) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto updated = client_.SetFunctionLocalType(to_u64(func_addr), local_id, new_type);
@@ -2878,7 +3509,7 @@ public:
         const std::string& condition,
         const std::string& group) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto added = client_.AddBreakpoint(
@@ -2893,7 +3524,7 @@ public:
 
     bool set_breakpoint_enabled(std::int64_t address, bool enabled) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto updated = client_.SetBreakpointEnabled(to_u64(address), enabled);
@@ -2902,7 +3533,7 @@ public:
 
     bool set_breakpoint_type(std::int64_t address, int type) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto updated = client_.SetBreakpointKind(to_u64(address), breakpoint_kind_from_type(type));
@@ -2911,7 +3542,7 @@ public:
 
     bool set_breakpoint_size(std::int64_t address, std::int64_t size) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto updated = client_.SetBreakpointSize(to_u64(address), to_u64(size));
@@ -2920,7 +3551,7 @@ public:
 
     bool set_breakpoint_condition(std::int64_t address, const std::string& condition) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto updated = client_.SetBreakpointCondition(to_u64(address), condition);
@@ -2929,7 +3560,7 @@ public:
 
     bool set_breakpoint_group(std::int64_t address, const std::string& group) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto updated = client_.SetBreakpointGroup(to_u64(address), group);
@@ -2938,7 +3569,7 @@ public:
 
     bool delete_breakpoint(std::int64_t address) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto deleted = client_.DeleteBreakpoint(to_u64(address));
@@ -2951,7 +3582,7 @@ public:
         const std::string& category,
         const std::string& comment) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto added = client_.AddBookmark(to_u64(address), type, category, comment);
@@ -2964,7 +3595,7 @@ public:
         const std::string& old_category,
         const std::string& new_type) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         libghidra::client::BookmarkRecord existing;
@@ -2985,7 +3616,7 @@ public:
         const std::string& old_category,
         const std::string& new_category) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         libghidra::client::BookmarkRecord existing;
@@ -3006,7 +3637,7 @@ public:
         const std::string& category,
         const std::string& comment) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         libghidra::client::BookmarkRecord existing;
@@ -3026,7 +3657,7 @@ public:
         const std::string& type,
         const std::string& category) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto deleted = client_.DeleteBookmark(to_u64(address), type, category);
@@ -3037,7 +3668,7 @@ public:
 
     bool add_perf_benchmark(const model::PerfBenchmarkRow& row) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto added = client_.AddPerfBenchmark(to_perf_record(row));
@@ -3049,7 +3680,7 @@ public:
     // re-add failed mid-flight — never fall back to it.
     bool delete_perf_benchmark(const std::string& bench_id) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto deleted = client_.DeletePerfBenchmark(bench_id);
@@ -3061,7 +3692,7 @@ public:
     bool set_program_option(const std::string& scope, const std::string& key,
                             const std::string& value) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto applied = client_.SetProgramOption(scope, key, value);
@@ -3070,7 +3701,7 @@ public:
 
     bool start_analysis(const std::string& mode, model::AnalysisPassRow& out) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto started = client_.StartAnalysis(mode);
@@ -3084,7 +3715,7 @@ public:
 
     bool cancel_analysis(std::int64_t pass_id) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto cancelled = client_.CancelAnalysis(static_cast<std::uint64_t>(pass_id));
@@ -3097,7 +3728,7 @@ public:
         const std::string& name,
         const std::string& comment) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto created = client_.CreateFunctionTag(name, comment);
@@ -3106,7 +3737,7 @@ public:
 
     bool delete_function_tag(const std::string& name) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto deleted = client_.DeleteFunctionTag(name);
@@ -3117,7 +3748,7 @@ public:
         std::int64_t func_addr,
         const std::string& tag_name) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto tagged = client_.TagFunction(to_u64(func_addr), tag_name);
@@ -3128,7 +3759,7 @@ public:
         std::int64_t func_addr,
         const std::string& tag_name) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto untagged = client_.UntagFunction(to_u64(func_addr), tag_name);
@@ -3137,7 +3768,7 @@ public:
 
     bool rename_type(const std::string& type_id, const std::string& new_name) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto updated = client_.RenameType(type_id, new_name);
@@ -3150,7 +3781,7 @@ public:
         std::int64_t size,
         const std::string& declaration) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         (void)declaration;
@@ -3161,7 +3792,7 @@ public:
 
     bool delete_type(const std::string& type_id) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto deleted = client_.DeleteType(type_id);
@@ -3172,7 +3803,7 @@ public:
         const std::string& name,
         const std::string& target_type) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto created = client_.CreateTypeAlias(name, target_type);
@@ -3181,7 +3812,7 @@ public:
 
     bool delete_type_alias(const std::string& type_id) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto deleted = client_.DeleteTypeAlias(type_id);
@@ -3192,7 +3823,7 @@ public:
         const std::string& type_id,
         const std::string& target_type) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto updated = client_.SetTypeAliasTarget(type_id, target_type);
@@ -3204,7 +3835,7 @@ public:
         std::int64_t width,
         bool is_signed) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto created = client_.CreateTypeEnum(name, to_u64(width), is_signed);
@@ -3213,7 +3844,7 @@ public:
 
     bool delete_type_enum(const std::string& type_id) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto deleted = client_.DeleteTypeEnum(type_id);
@@ -3225,7 +3856,7 @@ public:
         const std::string& name,
         std::int64_t value) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto created = client_.AddTypeEnumMember(type_id, name, value);
@@ -3236,7 +3867,7 @@ public:
         const std::string& type_id,
         std::int64_t ordinal) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto deleted = client_.DeleteTypeEnumMember(type_id, to_u64(ordinal));
@@ -3248,7 +3879,7 @@ public:
         std::int64_t ordinal,
         const std::string& new_name) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto updated = client_.RenameTypeMember(parent_type_id, to_u64(ordinal), new_name);
@@ -3261,7 +3892,7 @@ public:
         const std::string& member_type,
         std::int64_t size) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto created = client_.AddTypeMember(parent_type_id, member_name, member_type, to_u64(size));
@@ -3272,7 +3903,7 @@ public:
         const std::string& parent_type_id,
         std::int64_t ordinal) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto deleted = client_.DeleteTypeMember(parent_type_id, to_u64(ordinal));
@@ -3284,7 +3915,7 @@ public:
         std::int64_t ordinal,
         const std::string& new_type) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto updated = client_.SetTypeMemberType(parent_type_id, to_u64(ordinal), new_type);
@@ -3296,7 +3927,7 @@ public:
         std::int64_t ordinal,
         const std::string& comment) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto updated = client_.SetTypeMemberComment(parent_type_id, to_u64(ordinal), comment);
@@ -3308,7 +3939,7 @@ public:
         std::int64_t ordinal,
         const std::string& new_name) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto updated = client_.RenameTypeEnumMember(type_id, to_u64(ordinal), new_name);
@@ -3320,7 +3951,7 @@ public:
         std::int64_t ordinal,
         std::int64_t new_value) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto updated = client_.SetTypeEnumMemberValue(type_id, to_u64(ordinal), new_value);
@@ -3332,7 +3963,7 @@ public:
         std::int64_t ordinal,
         const std::string& comment) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto updated = client_.SetTypeEnumMemberComment(type_id, to_u64(ordinal), comment);
@@ -3344,7 +3975,7 @@ public:
         std::int64_t size,
         const std::string& declaration) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         (void)declaration;
@@ -3354,7 +3985,7 @@ public:
 
     bool delete_type_union(const std::string& type_id) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto deleted = client_.DeleteType(type_id);
@@ -3363,7 +3994,7 @@ public:
 
     bool save_database() override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto saved = client_.SaveProgram();
@@ -3372,7 +4003,7 @@ public:
 
     bool discard_changes() override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return false;
         }
         auto discarded = client_.DiscardProgram();
@@ -3390,7 +4021,7 @@ public:
 
     int parse_declarations(const std::string& source_text) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!ensure_session_open_locked()) {
+        if (!ensure_writable_session_open_locked()) {
             return -1;
         }
         auto parsed = client_.ParseDeclarations(source_text);
@@ -3565,20 +4196,38 @@ private:
         return options_.auto_open_program || !options_.project_path.empty() ||
                !options_.project_name.empty() || !options_.program_path.empty();
     }
+    bool annotation_bound_locked() const noexcept {
+        return !options_.read_only && session_initialized_ && annotation_binding_ &&
+            !annotation_binding_->program_id.empty() && annotation_binding_->program_id != "0" &&
+            !annotation_binding_->binding_id.empty();
+    }
+    libghidra::client::Status annotation_readiness_locked() const {
+        auto capabilities = client_.GetCapabilities();
+        if (!capabilities.ok()) return std::move(capabilities.status);
+        const libghidra::client::Capability* match = nullptr;
+        for (const auto& capability : *capabilities.value) {
+            if (capability.id != function_annotation::kNativeCapability) continue;
+            if (match) return libghidra::client::Status::Error("not_supported", "ambiguous guarded NoReturn capability");
+            match = &capability;
+        }
+        if (!match) return libghidra::client::Status::Error("not_supported", "guarded NoReturn capability absent");
+        if (match->status == "degraded")
+            return libghidra::client::Status::Error("access_conflict", match->note);
+        if (match->status != "ready")
+            return libghidra::client::Status::Error("not_supported", match->note);
+        return libghidra::client::Status::Ok();
+    }
 
     bool should_open_project_locked() const {
         return !options_.project_path.empty() || !options_.project_name.empty();
     }
 
     bool ensure_project_open_locked() const {
-        if (opened_program_.has_value()) {
+        if (opened_project_) {
             return true;
         }
         if (should_open_program_locked() && !options_.program_path.empty()) {
             return ensure_session_open_locked();
-        }
-        if (opened_project_) {
-            return true;
         }
         if (!should_open_project_locked()) {
             return true;
@@ -3597,11 +4246,23 @@ private:
         return true;
     }
 
-    bool ensure_session_open_locked() const {
-        if (!should_open_program_locked()) {
-            return true;
+    bool ensure_writable_session_open_locked(bool guarded_operation = false) const {
+        if (!guarded_operation && expected_contexts_.find(this) != expected_contexts_.end()) {
+            last_error_ = "not_supported: operation does not support expected source context";
+            xsql::set_vtab_error(last_error_); return false;
         }
-        if (opened_program_.has_value()) {
+        if (options_.read_only) {
+            last_error_ = "SQL source is read-only";
+            xsql::set_vtab_error(last_error_);
+            return false;
+        }
+        return ensure_session_open_locked();
+    }
+
+    bool ensure_session_open_locked() const {
+        if (session_initialized_) return true;
+        if (!should_open_program_locked()) {
+            session_initialized_ = true;
             return true;
         }
         libghidra::client::OpenProgramRequest req;
@@ -3622,6 +4283,7 @@ private:
             return false;
         }
         opened_program_ = *opened.value;
+        session_initialized_ = true;
         opened_project_ = true;
         last_error_.clear();
         return true;
@@ -3737,6 +4399,8 @@ private:
         mapped.namespace_name = row.namespace_name;
         mapped.signature = row.prototype;
         mapped.param_count = static_cast<std::int64_t>(row.parameter_count);
+        mapped.no_return = row.no_return;
+        mapped.signature_source = row.signature_source;
         return mapped;
     }
 
@@ -3749,7 +4413,16 @@ private:
         mapped.is_primary = row.is_primary ? 1 : 0;
         mapped.is_external = row.is_external ? 1 : 0;
         mapped.is_external_entry_point = row.is_external_entry_point ? 1 : 0;
+        mapped.import_slot = to_i64(row.import_slot_address);
+        mapped.native_symbol_id = std::to_string(row.symbol_id);
+        if (!row.source.empty()) mapped.name_source = row.source;
+        if (!row.full_name.empty()) mapped.full_name = row.full_name;
         return mapped;
+    }
+
+    static model::AddressSpaceInfo map_space(const libghidra::client::AddressSpaceDescriptor& space) {
+        return {space.name, space.kind, space.address_size_bits, space.addressable_unit_size_bytes,
+                space.min_offset, space.max_offset, space.is_overlay, space.physical_space_name};
     }
 
     static model::StringRow map_string(const libghidra::client::DefinedStringRecord& row) {
@@ -3917,34 +4590,9 @@ private:
     }
 
     int derive_bitness_locked() const {
-        if (!opened_program_.has_value()) {
-            return 0;
-        }
-        const auto& lang = opened_program_->language_id;
-        // Ghidra language_id format: "processor:endian:size:variant"
-        // e.g. "x86:LE:64:default", "ARM:LE:32:v8"
-        // Extract the size field (third colon-separated component).
-        std::size_t first = lang.find(':');
-        if (first == std::string::npos) {
-            return 0;
-        }
-        std::size_t second = lang.find(':', first + 1);
-        if (second == std::string::npos) {
-            return 0;
-        }
-        std::size_t third = lang.find(':', second + 1);
-        std::string bits_str = (third != std::string::npos)
-                                   ? lang.substr(second + 1, third - second - 1)
-                                   : lang.substr(second + 1);
-        if (bits_str == "64") {
-            return 64;
-        }
-        if (bits_str == "32") {
-            return 32;
-        }
-        if (bits_str == "16") {
-            return 16;
-        }
+        if (opened_program_ && opened_program_->language_size_bits
+            && *opened_program_->language_size_bits <= static_cast<std::uint32_t>(std::numeric_limits<int>::max()))
+            return static_cast<int>(*opened_program_->language_size_bits);
         return 0;
     }
 
@@ -3952,6 +4600,9 @@ private:
     mutable std::mutex mu_;
     mutable std::string last_error_;
     mutable std::optional<libghidra::client::OpenProgramResponse> opened_program_;
+    mutable std::optional<SourceFreshnessToken> metadata_revision_;
+    mutable std::optional<SourceFreshnessToken> annotation_binding_;
+    mutable bool session_initialized_ = false;
     // Program identity observed at the last freshness check; a change means the
     // host switched programs and opened_program_ must be re-described.
     mutable std::string last_program_identity_;
@@ -3960,6 +4611,10 @@ private:
     // never be used as a fallback (a stale path next to fresh name/hashes).
     mutable bool program_identity_switched_ = false;
     mutable bool opened_project_ = false;
+    // The imports by EXTERNAL-space offset (external_targets_locked), with the
+    // program identity and modification number they were read at.
+    mutable std::shared_ptr<const ExternalTargets> external_targets_;
+    mutable std::string external_targets_key_;
     mutable libghidra::client::HttpClient client_;
 };
 #endif

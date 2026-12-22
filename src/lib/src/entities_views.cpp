@@ -25,7 +25,7 @@ namespace ghidrasql::entities {
             CREATE VIEW IF NOT EXISTS memory_hexdump AS
             SELECT
                 addr,
-                printf('%02X', value) AS byte_hex,
+                CAST(printf('%02X', value) AS TEXT) AS byte_hex,
                 segment_name,
                 func_addr,
                 source_kind
@@ -40,16 +40,17 @@ namespace ghidrasql::entities {
                     item_addr,
                     func_addr,
                     source_kind,
-                    COUNT(*) AS item_size,
-                    MIN(addr) AS item_start_addr,
-                    MAX(addr) + 1 AS item_end_addr
+                    CAST(COUNT(*) AS INTEGER) AS item_size,
+                    -- CAST keeps the address columns typed: an aggregate has none.
+                    CAST(MIN(addr) AS INTEGER) AS item_start_addr,
+                    CAST(MAX(addr) + 1 AS INTEGER) AS item_end_addr
                 FROM bytes
                 GROUP BY item_addr, func_addr, source_kind
             )
             SELECT
                 mb.addr,
                 mb.value,
-                printf('%02X', mb.value) AS byte_hex,
+                CAST(printf('%02X', mb.value) AS TEXT) AS byte_hex,
                 mb.ascii,
                 mb.is_printable,
                 mb.segment_name,
@@ -72,10 +73,11 @@ namespace ghidrasql::entities {
             WITH agg AS (
                 SELECT
                     item_addr,
-                    MIN(addr) AS start_addr,
-                    MAX(addr) + 1 AS end_addr,
-                    COUNT(*) AS byte_count,
-                    SUM(CASE WHEN is_printable = 1 THEN 1 ELSE 0 END) AS printable_count,
+                    -- CAST keeps the address columns typed: an aggregate has none.
+                    CAST(MIN(addr) AS INTEGER) AS start_addr,
+                    CAST(MAX(addr) + 1 AS INTEGER) AS end_addr,
+                    CAST(COUNT(*) AS INTEGER) AS byte_count,
+                    CAST(SUM(CASE WHEN is_printable = 1 THEN 1 ELSE 0 END) AS INTEGER) AS printable_count,
                     func_addr,
                     source_kind,
                     segment_name
@@ -98,11 +100,12 @@ namespace ghidrasql::entities {
             CREATE VIEW IF NOT EXISTS callgraph_edges AS
             SELECT
                 c.src_func_addr,
-                COALESCE(NULLIF(c.src_func_name, ''),
-                         printf('sub_%X', c.src_func_addr)) AS src_func_name,
+                -- CAST keeps a declared column type: a bare COALESCE has none.
+                CAST(COALESCE(NULLIF(c.src_func_name, ''),
+                              printf('sub_%X', c.src_func_addr)) AS TEXT) AS src_func_name,
                 c.dst_func_addr,
-                COALESCE(NULLIF(c.dst_func_name, ''),
-                         printf('sub_%X', c.dst_func_addr)) AS dst_func_name,
+                CAST(COALESCE(NULLIF(c.dst_func_name, ''),
+                              printf('sub_%X', c.dst_func_addr)) AS TEXT) AS dst_func_name,
                 c.call_site,
                 -- Raw target. dst_func_addr is 0 when the destination is not
                 -- inside a function (import, PLT/thunk stub, unresolved
@@ -124,10 +127,13 @@ namespace ghidrasql::entities {
                 d.segment_name,
                 d.is_string,
                 d.is_initialized,
-                COUNT(x.from_addr) AS xref_count
+                CAST(COALESCE(x.xref_count, 0) AS INTEGER) AS xref_count
             FROM data_items d
-            LEFT JOIN xrefs x ON x.to_addr = d.addr
-            GROUP BY d.addr, d.name, d.data_type, d.size, d.value_repr, d.segment_name, d.is_string, d.is_initialized
+            LEFT JOIN (
+                SELECT to_addr, COUNT(from_addr) AS xref_count
+                FROM xrefs
+                GROUP BY to_addr
+            ) x ON x.to_addr = d.addr
             ORDER BY d.addr
         )");
 
@@ -210,10 +216,11 @@ namespace ghidrasql::entities {
                 src_func_addr AS func_addr,
                 src_func_name,
                 call_site AS addr,
-                CASE
+                -- CAST keeps a declared column type: a bare CASE has none.
+                CAST(CASE
                     WHEN dst_func_addr IS NOT NULL AND dst_func_addr != 0 THEN dst_func_addr
                     ELSE dst_addr
-                END AS callee_addr,
+                END AS INTEGER) AS callee_addr,
                 dst_func_name AS callee_name,
                 call_site AS call_addr,
                 kind
@@ -226,7 +233,7 @@ namespace ghidrasql::entities {
                 func_addr AS func_addr,
                 start_addr,
                 end_addr,
-                (end_addr - start_addr) AS size,
+                CAST((end_addr - start_addr) AS INTEGER) AS size,
                 in_degree,
                 out_degree
             FROM blocks
@@ -237,16 +244,16 @@ namespace ghidrasql::entities {
             WITH call_nodes AS (
                 SELECT
                     c.src_func_addr AS func_addr,
-                    ROW_NUMBER() OVER (
+                    CAST(ROW_NUMBER() OVER (
                         PARTITION BY c.src_func_addr
                         ORDER BY c.call_site, c.dst_func_addr, c.dst_addr
-                    ) AS item_id,
-                    1 AS is_expr,
-                    0 AS op,
-                    'cot_call' AS op_name,
+                    ) AS INTEGER) AS item_id,
+                    CAST(1 AS INTEGER) AS is_expr,
+                    CAST(0 AS INTEGER) AS op,
+                    CAST('cot_call' AS TEXT) AS op_name,
                     c.call_site AS addr,
                     CAST(NULL AS INTEGER) AS parent_id,
-                    2 AS depth,
+                    CAST(2 AS INTEGER) AS depth,
                     CAST(NULL AS INTEGER) AS x_id,
                     CAST(NULL AS INTEGER) AS y_id,
                     CAST(NULL AS INTEGER) AS z_id,
@@ -263,20 +270,20 @@ namespace ghidrasql::entities {
             loop_nodes AS (
                 SELECT
                     l.func_addr,
-                    100000 + ROW_NUMBER() OVER (
+                    CAST(100000 + ROW_NUMBER() OVER (
                         PARTITION BY l.func_addr
                         ORDER BY l.header_addr, l.start_addr
-                    ) AS item_id,
-                    0 AS is_expr,
-                    0 AS op,
-                    CASE lower(COALESCE(l.loop_kind, 'while'))
+                    ) AS INTEGER) AS item_id,
+                    CAST(0 AS INTEGER) AS is_expr,
+                    CAST(0 AS INTEGER) AS op,
+                    CAST(CASE lower(COALESCE(l.loop_kind, 'while'))
                         WHEN 'for' THEN 'cit_for'
                         WHEN 'do' THEN 'cit_do'
                         ELSE 'cit_while'
-                    END AS op_name,
+                    END AS TEXT) AS op_name,
                     l.header_addr AS addr,
                     CAST(NULL AS INTEGER) AS parent_id,
-                    1 AS depth,
+                    CAST(1 AS INTEGER) AS depth,
                     CAST(NULL AS INTEGER) AS x_id,
                     CAST(NULL AS INTEGER) AS y_id,
                     CAST(NULL AS INTEGER) AS z_id,
@@ -290,16 +297,16 @@ namespace ghidrasql::entities {
             if_nodes AS (
                 SELECT
                     b.func_addr,
-                    200000 + ROW_NUMBER() OVER (
+                    CAST(200000 + ROW_NUMBER() OVER (
                         PARTITION BY b.func_addr
                         ORDER BY b.start_addr
-                    ) AS item_id,
-                    0 AS is_expr,
-                    0 AS op,
-                    'cit_if' AS op_name,
+                    ) AS INTEGER) AS item_id,
+                    CAST(0 AS INTEGER) AS is_expr,
+                    CAST(0 AS INTEGER) AS op,
+                    CAST('cit_if' AS TEXT) AS op_name,
                     b.start_addr AS addr,
                     CAST(NULL AS INTEGER) AS parent_id,
-                    1 AS depth,
+                    CAST(1 AS INTEGER) AS depth,
                     CAST(NULL AS INTEGER) AS x_id,
                     CAST(NULL AS INTEGER) AS y_id,
                     CAST(NULL AS INTEGER) AS z_id,
@@ -314,16 +321,16 @@ namespace ghidrasql::entities {
             return_nodes AS (
                 SELECT
                     f.addr AS func_addr,
-                    300000 + ROW_NUMBER() OVER (ORDER BY f.addr) AS item_id,
-                    0 AS is_expr,
-                    0 AS op,
-                    'cit_return' AS op_name,
+                    CAST(300000 + ROW_NUMBER() OVER (ORDER BY f.addr) AS INTEGER) AS item_id,
+                    CAST(0 AS INTEGER) AS is_expr,
+                    CAST(0 AS INTEGER) AS op,
+                    CAST('cit_return' AS TEXT) AS op_name,
                     CASE
                         WHEN f.end_addr > f.addr THEN f.end_addr - 1
                         ELSE f.addr
                     END AS addr,
                     CAST(NULL AS INTEGER) AS parent_id,
-                    1 AS depth,
+                    CAST(1 AS INTEGER) AS depth,
                     CAST(NULL AS INTEGER) AS x_id,
                     CAST(NULL AS INTEGER) AS y_id,
                     CAST(NULL AS INTEGER) AS z_id,
@@ -356,22 +363,22 @@ namespace ghidrasql::entities {
             )
             SELECT
                 c.func_addr,
-                c.item_id AS call_item_id,
-                COALESCE(p.ordinal, 0) AS arg_idx,
-                'cot_var' AS arg_op,
+                CAST(c.item_id AS INTEGER) AS call_item_id,
+                CAST(COALESCE(p.ordinal, 0) AS INTEGER) AS arg_idx,
+                CAST('cot_var' AS TEXT) AS arg_op,
                 CAST(NULL AS INTEGER) AS arg_item_id,
-                CASE
+                CAST(CASE
                     WHEN lower(COALESCE(p.storage, '')) LIKE '%stack%'
                         OR lower(COALESCE(p.storage, '')) LIKE '%stk%' THEN 1
                     ELSE 0
-                END AS arg_var_is_stk,
-                COALESCE(p.ordinal, 0) AS arg_var_idx,
-                COALESCE(NULLIF(p.param_name, ''), printf('arg_%d', COALESCE(p.ordinal, 0))) AS arg_var_name,
+                END AS INTEGER) AS arg_var_is_stk,
+                CAST(COALESCE(p.ordinal, 0) AS INTEGER) AS arg_var_idx,
+                CAST(COALESCE(NULLIF(p.param_name, ''), printf('arg_%d', COALESCE(p.ordinal, 0))) AS TEXT) AS arg_var_name,
                 CAST(NULL AS INTEGER) AS arg_var_stkoff,
-                CASE
+                CAST(CASE
                     WHEN lower(COALESCE(p.storage, '')) LIKE '%reg%' THEN p.storage
                     ELSE CAST(NULL AS TEXT)
-                END AS arg_var_mreg
+                END AS INTEGER) AS arg_var_mreg
             FROM calls c
             LEFT JOIN function_params p ON p.func_addr = c.func_addr
         )");
@@ -382,17 +389,17 @@ namespace ghidrasql::entities {
                 c.func_addr,
                 c.item_id,
                 c.addr,
-                c.depth AS call_depth,
+                CAST(c.depth AS INTEGER) AS call_depth,
                 c.obj_addr AS callee_addr,
-                COALESCE(n.name, f.name, c.var_name, '') AS callee_name,
-                CASE
+                CAST(COALESCE(n.name, f.name, c.var_name, '') AS TEXT) AS callee_name,
+                CAST(CASE
                     WHEN c.obj_addr IS NOT NULL AND c.obj_addr != 0 THEN 'cot_obj'
                     ELSE 'cot_helper'
-                END AS callee_op,
-                CASE
+                END AS TEXT) AS callee_op,
+                CAST(CASE
                     WHEN c.obj_addr IS NOT NULL AND c.obj_addr != 0 THEN CAST(NULL AS TEXT)
                     ELSE c.var_name
-                END AS helper_name
+                END AS TEXT) AS helper_name
             FROM ctree c
             LEFT JOIN funcs f ON f.addr = c.obj_addr
             LEFT JOIN names n ON n.addr = c.obj_addr
@@ -418,13 +425,13 @@ namespace ghidrasql::entities {
             SELECT
                 i.func_addr,
                 i.addr AS addr,
-                CASE lower(i.mnemonic)
+                CAST(CASE lower(i.mnemonic)
                     WHEN 'imul' THEN 'cot_mul'
                     WHEN 'idiv' THEN 'cot_div'
                     WHEN 'sar' THEN 'cot_sar'
                     WHEN 'sal' THEN 'cot_shl'
                     ELSE 'cot_add'
-                END AS op_name
+                END AS TEXT) AS op_name
             FROM instructions i
             WHERE lower(i.mnemonic) IN ('imul', 'idiv', 'sar', 'sal', 'sub', 'add')
         )");
@@ -434,10 +441,10 @@ namespace ghidrasql::entities {
             SELECT
                 i.func_addr,
                 i.addr AS addr,
-                'cot_eq' AS op_name,
-                'cot_var' AS lhs_op,
-                'cot_num' AS rhs_op,
-                0 AS rhs_num
+                CAST('cot_eq' AS TEXT) AS op_name,
+                CAST('cot_var' AS TEXT) AS lhs_op,
+                CAST('cot_num' AS TEXT) AS rhs_op,
+                CAST(0 AS INTEGER) AS rhs_num
             FROM instructions i
             WHERE lower(i.mnemonic) = 'cmp'
                OR lower(i.mnemonic) = ('te' || 'st')
@@ -448,9 +455,9 @@ namespace ghidrasql::entities {
             SELECT
                 i.func_addr,
                 i.addr AS addr,
-                'cot_asg' AS op_name,
-                'cot_var' AS lhs_op,
-                'cot_var' AS rhs_op
+                CAST('cot_asg' AS TEXT) AS op_name,
+                CAST('cot_var' AS TEXT) AS lhs_op,
+                CAST('cot_var' AS TEXT) AS rhs_op
             FROM instructions i
             WHERE lower(i.mnemonic) IN ('mov', 'lea')
         )");
@@ -460,7 +467,7 @@ namespace ghidrasql::entities {
             SELECT
                 i.func_addr,
                 i.addr AS addr,
-                'cot_ptr' AS op_name,
+                CAST('cot_ptr' AS TEXT) AS op_name,
                 i.operands AS expr
             FROM instructions i
             WHERE instr(i.operands, '[') > 0
@@ -474,11 +481,11 @@ namespace ghidrasql::entities {
                 c.addr,
                 c.call_depth,
                 l.header_addr AS loop_id,
-                CASE lower(COALESCE(l.loop_kind, 'while'))
+                CAST(CASE lower(COALESCE(l.loop_kind, 'while'))
                     WHEN 'for' THEN 'cit_for'
                     WHEN 'do' THEN 'cit_do'
                     ELSE 'cit_while'
-                END AS loop_op,
+                END AS TEXT) AS loop_op,
                 c.callee_addr,
                 c.callee_name,
                 c.helper_name
@@ -494,7 +501,7 @@ namespace ghidrasql::entities {
             WITH if_nodes AS (
                 SELECT
                     func_addr,
-                    item_id AS if_id,
+                    CAST(item_id AS INTEGER) AS if_id,
                     addr AS if_addr
                 FROM ctree_v_ifs
             ),
@@ -505,7 +512,7 @@ namespace ghidrasql::entities {
                     c.addr,
                     c.call_depth,
                     i.if_id,
-                    CASE WHEN (c.item_id % 2) = 0 THEN 'then' ELSE 'else' END AS branch,
+                    CAST(CASE WHEN (c.item_id % 2) = 0 THEN 'then' ELSE 'else' END AS TEXT) AS branch,
                     c.callee_addr,
                     c.callee_name,
                     c.helper_name,
@@ -548,16 +555,16 @@ namespace ghidrasql::entities {
                 SELECT
                     c.func_addr AS root_func,
                     c.callee_addr AS current_func,
-                    1 AS depth,
-                    printf('%lld>%lld', c.func_addr, c.callee_addr) AS path
+                    CAST(1 AS INTEGER) AS depth,
+                    CAST(printf('%lld>%lld', c.func_addr, c.callee_addr) AS TEXT) AS path
                 FROM ctree_v_calls c
                 WHERE c.callee_addr IS NOT NULL AND c.callee_addr != 0
                 UNION ALL
                 SELECT
                     ch.root_func,
                     c.callee_addr AS current_func,
-                    ch.depth + 1 AS depth,
-                    ch.path || '>' || printf('%lld', c.callee_addr) AS path
+                    CAST(ch.depth + 1 AS INTEGER) AS depth,
+                    CAST(ch.path || '>' || printf('%lld', c.callee_addr) AS TEXT) AS path
                 FROM chain ch
                 JOIN ctree_v_calls c ON c.func_addr = ch.current_func
                 WHERE ch.depth < 10
@@ -575,16 +582,16 @@ namespace ghidrasql::entities {
                 SELECT
                     c.func_addr AS root_func,
                     c.callee_addr AS current_func,
-                    1 AS depth,
-                    printf('%lld>%lld', c.func_addr, c.callee_addr) AS path
+                    CAST(1 AS INTEGER) AS depth,
+                    CAST(printf('%lld>%lld', c.func_addr, c.callee_addr) AS TEXT) AS path
                 FROM disasm_calls c
                 WHERE c.callee_addr IS NOT NULL AND c.callee_addr != 0
                 UNION ALL
                 SELECT
                     ch.root_func,
                     c.callee_addr AS current_func,
-                    ch.depth + 1 AS depth,
-                    ch.path || '>' || printf('%lld', c.callee_addr) AS path
+                    CAST(ch.depth + 1 AS INTEGER) AS depth,
+                    CAST(ch.path || '>' || printf('%lld', c.callee_addr) AS TEXT) AS path
                 FROM chain ch
                 JOIN disasm_calls c ON c.func_addr = ch.current_func
                 WHERE ch.depth < 10
@@ -676,28 +683,28 @@ namespace ghidrasql::entities {
             )
             SELECT
                 func_addr,
-                CASE
+                CAST(CASE
                     WHEN local_id GLOB 'arg[0-9]*' THEN CAST(substr(local_id, 4) AS INTEGER)
                     WHEN local_id GLOB 'var[0-9]*' THEN CAST(substr(local_id, 4) AS INTEGER)
                     WHEN local_id GLOB 'local[0-9]*' THEN CAST(substr(local_id, 6) AS INTEGER)
                     ELSE derived_idx
-                END AS idx,
+                END AS INTEGER) AS idx,
                 name,
                 type,
-                CASE
+                CAST(CASE
                     WHEN lower(COALESCE(storage, '')) LIKE '%stack%'
                         OR lower(COALESCE(storage, '')) LIKE '%stk%' THEN 1
                     ELSE 0
-                END AS is_stk_var,
-                CASE
+                END AS INTEGER) AS is_stk_var,
+                CAST(CASE
                     WHEN lower(COALESCE(storage, '')) LIKE '%reg%' THEN 1
                     ELSE 0
-                END AS is_reg_var,
+                END AS INTEGER) AS is_reg_var,
                 CAST(NULL AS INTEGER) AS stkoff,
-                CASE
+                CAST(CASE
                     WHEN lower(COALESCE(storage, '')) LIKE '%reg%' THEN storage
                     ELSE CAST(NULL AS TEXT)
-                END AS mreg,
+                END AS INTEGER) AS mreg,
                 local_id,
                 storage,
                 role
@@ -730,32 +737,32 @@ namespace ghidrasql::entities {
             CREATE VIEW IF NOT EXISTS ctree_v_returns AS
             SELECT
                 f.addr AS func_addr,
-                400000 + ROW_NUMBER() OVER (ORDER BY f.addr) AS item_id,
-                CASE
+                CAST(400000 + ROW_NUMBER() OVER (ORDER BY f.addr) AS INTEGER) AS item_id,
+                CAST(CASE
                     WHEN f.end_addr > f.addr THEN f.end_addr - 1
                     ELSE f.addr
-                END AS addr,
-                CASE
+                END AS INTEGER) AS addr,
+                CAST(CASE
                     WHEN f.return_is_void = 1 THEN 'cot_empty'
                     WHEN f.return_is_integral = 1 THEN 'cot_num'
                     ELSE 'cot_var'
-                END AS return_op,
+                END AS TEXT) AS return_op,
                 CAST(NULL AS INTEGER) AS return_item_id,
-                CASE
+                CAST(CASE
                     WHEN f.return_is_integral = 1 THEN 0
                     ELSE CAST(NULL AS INTEGER)
-                END AS return_num,
+                END AS INTEGER) AS return_num,
                 CAST(NULL AS TEXT) AS return_str,
-                CASE
+                CAST(CASE
                     WHEN f.return_is_void = 1 THEN CAST(NULL AS TEXT)
                     ELSE 'retval'
-                END AS return_var,
+                END AS TEXT) AS return_var,
                 CAST(NULL AS INTEGER) AS return_var_idx,
-                0 AS returns_arg,
-                0 AS returns_stk_var,
+                CAST(0 AS INTEGER) AS returns_arg,
+                CAST(0 AS INTEGER) AS returns_stk_var,
                 CAST(NULL AS TEXT) AS return_obj,
                 CAST(NULL AS INTEGER) AS return_obj_addr,
-                0 AS returns_call_result,
+                CAST(0 AS INTEGER) AS returns_call_result,
                 f.return_type
             FROM funcs f
         )");
@@ -787,8 +794,8 @@ namespace ghidrasql::entities {
                     arg_index,
                     arg_name,
                     arg_type,
-                    trim(replace(replace(replace(replace(lower(arg_type), '*', ''), '&', ''), 'const', ''), 'volatile', '')) AS base_type,
-                    LENGTH(arg_type) - LENGTH(replace(arg_type, '*', '')) AS ptr_depth
+                    CAST(trim(replace(replace(replace(replace(lower(arg_type), '*', ''), '&', ''), 'const', ''), 'volatile', '')) AS TEXT) AS base_type,
+                    CAST(LENGTH(arg_type) - LENGTH(replace(arg_type, '*', '')) AS INTEGER) AS ptr_depth
                 FROM args
             )
             SELECT
@@ -798,46 +805,46 @@ namespace ghidrasql::entities {
                 arg_name,
                 arg_type,
                 arg_type AS type_decl,
-                CASE WHEN instr(arg_type, '*') > 0 OR instr(arg_type, '&') > 0 THEN 1 ELSE 0 END AS is_ptr,
-                CASE
+                CAST(CASE WHEN instr(arg_type, '*') > 0 OR instr(arg_type, '&') > 0 THEN 1 ELSE 0 END AS INTEGER) AS is_ptr,
+                CAST(CASE
                     WHEN base_type IN ('int', 'signed int', 'unsigned int', 'int32_t', 'uint32_t') THEN 1
                     ELSE 0
-                END AS is_int,
-                CASE
+                END AS INTEGER) AS is_int,
+                CAST(CASE
                     WHEN base_type LIKE '%int%' OR base_type IN ('char','short','long','bool','byte','word','dword','qword','size_t','ssize_t') THEN 1
                     ELSE 0
-                END AS is_integral,
-                CASE
+                END AS INTEGER) AS is_integral,
+                CAST(CASE
                     WHEN base_type LIKE '%float%' OR base_type LIKE '%double%' THEN 1
                     ELSE 0
-                END AS is_float,
-                CASE
+                END AS INTEGER) AS is_float,
+                CAST(CASE
                     WHEN base_type = 'void' THEN 1
                     ELSE 0
-                END AS is_void,
-                CASE WHEN lower(arg_type) LIKE 'struct %' THEN 1 ELSE 0 END AS is_struct,
-                CASE WHEN instr(arg_type, '[') > 0 THEN 1 ELSE 0 END AS is_array,
+                END AS INTEGER) AS is_void,
+                CAST(CASE WHEN lower(arg_type) LIKE 'struct %' THEN 1 ELSE 0 END AS INTEGER) AS is_struct,
+                CAST(CASE WHEN instr(arg_type, '[') > 0 THEN 1 ELSE 0 END AS INTEGER) AS is_array,
                 ptr_depth,
                 base_type,
-                CASE WHEN instr(arg_type, '*') > 0 OR instr(arg_type, '&') > 0 THEN 1 ELSE 0 END AS is_ptr_resolved,
-                CASE
+                CAST(CASE WHEN instr(arg_type, '*') > 0 OR instr(arg_type, '&') > 0 THEN 1 ELSE 0 END AS INTEGER) AS is_ptr_resolved,
+                CAST(CASE
                     WHEN base_type IN ('int', 'signed int', 'unsigned int', 'int32_t', 'uint32_t') THEN 1
                     ELSE 0
-                END AS is_int_resolved,
-                CASE
+                END AS INTEGER) AS is_int_resolved,
+                CAST(CASE
                     WHEN base_type LIKE '%int%' OR base_type IN ('char','short','long','bool','byte','word','dword','qword','size_t','ssize_t') THEN 1
                     ELSE 0
-                END AS is_integral_resolved,
-                CASE
+                END AS INTEGER) AS is_integral_resolved,
+                CAST(CASE
                     WHEN base_type LIKE '%float%' OR base_type LIKE '%double%' THEN 1
                     ELSE 0
-                END AS is_float_resolved,
-                CASE
+                END AS INTEGER) AS is_float_resolved,
+                CAST(CASE
                     WHEN base_type = 'void' THEN 1
                     ELSE 0
-                END AS is_void_resolved,
-                ptr_depth AS ptr_depth_resolved,
-                base_type AS base_type_resolved
+                END AS INTEGER) AS is_void_resolved,
+                CAST(ptr_depth AS INTEGER) AS ptr_depth_resolved,
+                CAST(base_type AS TEXT) AS base_type_resolved
             FROM normalized
         )");
 
@@ -848,20 +855,20 @@ namespace ghidrasql::entities {
                 SELECT
                     src_func_addr,
                     dst_func_addr,
-                    SUM(edge_count) AS total_edges,
-                    MAX(src_func_name) AS src_func_name,
-                    MAX(dst_func_name) AS dst_func_name
+                    CAST(SUM(edge_count) AS INTEGER) AS total_edges,
+                    CAST(MAX(src_func_name) AS TEXT) AS src_func_name,
+                    CAST(MAX(dst_func_name) AS TEXT) AS dst_func_name
                 FROM function_calls
                 GROUP BY src_func_addr, dst_func_addr
             )
             SELECT
                 a.src_func_addr,
-                COALESCE(NULLIF(a.src_func_name, ''), printf('sub_%X', a.src_func_addr)) AS src_func_name,
+                CAST(COALESCE(NULLIF(a.src_func_name, ''), printf('sub_%X', a.src_func_addr)) AS TEXT) AS src_func_name,
                 a.dst_func_addr,
-                COALESCE(
+                CAST(COALESCE(
                     NULLIF(a.dst_func_name, ''),
                     printf('sub_%X', a.dst_func_addr)
-                ) AS dst_func_name,
+                ) AS TEXT) AS dst_func_name,
                 a.total_edges
             FROM agg a
         )");
@@ -871,7 +878,7 @@ namespace ghidrasql::entities {
             SELECT
                 f.addr AS func_addr,
                 f.name AS func_name,
-                COALESCE(m.string_ref_count, 0) AS ref_count
+                CAST(COALESCE(m.string_ref_count, 0) AS INTEGER) AS ref_count
             FROM funcs f
             LEFT JOIN function_metrics m ON m.func_addr = f.addr
         )");
@@ -890,7 +897,7 @@ namespace ghidrasql::entities {
                 m.call_out_count,
                 m.string_ref_count,
                 m.token_count,
-                ((m.call_in_count * 3) + (m.call_out_count * 2) + m.string_ref_count + m.cyclomatic_complexity) AS hotness_score
+                CAST(((m.call_in_count * 3) + (m.call_out_count * 2) + m.string_ref_count + m.cyclomatic_complexity) AS INTEGER) AS hotness_score
             FROM function_metrics m
         )");
 
@@ -900,21 +907,21 @@ namespace ghidrasql::entities {
                 p.func_addr,
                 p.func_name,
                 p.text AS pseudocode,
-                COALESCE((
+                CAST(COALESCE((
                     SELECT COUNT(*)
                     FROM decomp_tokens dt
                     WHERE dt.func_addr = p.func_addr
-                ), 0) AS token_count,
-                COALESCE((
+                ), 0) AS INTEGER) AS token_count,
+                CAST(COALESCE((
                     SELECT COUNT(*)
                     FROM decomp_lvars dl
                     WHERE dl.func_addr = p.func_addr
-                ), 0) AS local_count,
-                COALESCE((
+                ), 0) AS INTEGER) AS local_count,
+                CAST(COALESCE((
                     SELECT fm.hotness_score
                     FROM function_metrics_scored fm
                     WHERE fm.func_addr = p.func_addr
-                ), 0) AS hotness_score
+                ), 0) AS INTEGER) AS hotness_score
             FROM pseudocode p
         )");
 
@@ -922,7 +929,7 @@ namespace ghidrasql::entities {
             CREATE VIEW IF NOT EXISTS decompiler_token_counts AS
             SELECT
                 func_addr,
-                COUNT(*) AS token_count
+                CAST(COUNT(*) AS INTEGER) AS token_count
             FROM decomp_tokens
             GROUP BY func_addr
         )");
@@ -930,7 +937,7 @@ namespace ghidrasql::entities {
         db.exec(R"(
             CREATE VIEW IF NOT EXISTS decomp_param_summary AS
             WITH params AS (
-                SELECT func_addr, COUNT(*) AS param_count
+                SELECT func_addr, CAST(COUNT(*) AS INTEGER) AS param_count
                 FROM decomp_lvars
                 WHERE role = 'param'
                 GROUP BY func_addr
@@ -938,7 +945,7 @@ namespace ghidrasql::entities {
             SELECT
                 f.addr AS func_addr,
                 f.name AS func_name,
-                COALESCE(p.param_count, 0) AS param_count
+                CAST(COALESCE(p.param_count, 0) AS INTEGER) AS param_count
             FROM funcs f
             LEFT JOIN params p ON p.func_addr = f.addr
             ORDER BY f.addr
@@ -947,12 +954,12 @@ namespace ghidrasql::entities {
         db.exec(R"(
             CREATE VIEW IF NOT EXISTS type_layout AS
             WITH member_counts AS (
-                SELECT parent_type_id AS type_id, COUNT(*) AS member_count
+                SELECT parent_type_id AS type_id, CAST(COUNT(*) AS INTEGER) AS member_count
                 FROM type_members
                 GROUP BY parent_type_id
             ),
             enum_counts AS (
-                SELECT type_id, COUNT(*) AS enum_member_count
+                SELECT type_id, CAST(COUNT(*) AS INTEGER) AS enum_member_count
                 FROM type_enum_members
                 GROUP BY type_id
             )
@@ -961,8 +968,8 @@ namespace ghidrasql::entities {
                 t.name,
                 t.kind,
                 t.size,
-                COALESCE(m.member_count, 0) AS member_count,
-                COALESCE(e.enum_member_count, 0) AS enum_member_count
+                CAST(COALESCE(m.member_count, 0) AS INTEGER) AS member_count,
+                CAST(COALESCE(e.enum_member_count, 0) AS INTEGER) AS enum_member_count
             FROM types t
             LEFT JOIN member_counts m ON m.type_id = t.type_id
             LEFT JOIN enum_counts e ON e.type_id = t.type_id
@@ -993,46 +1000,46 @@ namespace ghidrasql::entities {
                     OR mt.name = tm.member_type
             )
             SELECT
-                COALESCE(
+                CAST(COALESCE(
                     parent_ordinal,
                     CAST(NULLIF(parent_resolved_id, '') AS INTEGER),
                     CAST(NULLIF(parent_type_id, '') AS INTEGER),
                     0
-                ) AS type_ordinal,
-                COALESCE(parent_type_name, parent_type_id) AS type_name,
+                ) AS INTEGER) AS type_ordinal,
+                CAST(COALESCE(parent_type_name, parent_type_id) AS TEXT) AS type_name,
                 ordinal AS member_index,
                 member_name,
                 offset,
-                (offset * 8) AS offset_bits,
+                CAST((offset * 8) AS INTEGER) AS offset_bits,
                 size,
-                (size * 8) AS size_bits,
+                CAST((size * 8) AS INTEGER) AS size_bits,
                 member_type,
-                0 AS is_bitfield,
-                0 AS is_baseclass,
-                '' AS comment,
-                CASE
+                CAST(0 AS INTEGER) AS is_bitfield,
+                CAST(0 AS INTEGER) AS is_baseclass,
+                CAST('' AS TEXT) AS comment,
+                CAST(CASE
                     WHEN lower(COALESCE(member_kind, member_type, '')) = 'struct' THEN 1
                     ELSE 0
-                END AS mt_is_struct,
-                CASE
+                END AS INTEGER) AS mt_is_struct,
+                CAST(CASE
                     WHEN lower(COALESCE(member_kind, member_type, '')) = 'union' THEN 1
                     ELSE 0
-                END AS mt_is_union,
-                CASE
+                END AS INTEGER) AS mt_is_union,
+                CAST(CASE
                     WHEN lower(COALESCE(member_kind, member_type, '')) = 'enum' THEN 1
                     ELSE 0
-                END AS mt_is_enum,
-                CASE
+                END AS INTEGER) AS mt_is_enum,
+                CAST(CASE
                     WHEN lower(COALESCE(member_kind, member_type, '')) = 'ptr'
                         OR instr(member_type, '*') > 0 THEN 1
                     ELSE 0
-                END AS mt_is_ptr,
-                CASE
+                END AS INTEGER) AS mt_is_ptr,
+                CAST(CASE
                     WHEN lower(COALESCE(member_kind, member_type, '')) = 'array'
                         OR instr(member_type, '[') > 0 THEN 1
                     ELSE 0
-                END AS mt_is_array,
-                COALESCE(CAST(NULLIF(member_resolved_id, '') AS INTEGER), 0) AS member_type_ordinal
+                END AS INTEGER) AS mt_is_array,
+                CAST(COALESCE(CAST(NULLIF(member_resolved_id, '') AS INTEGER), 0) AS INTEGER) AS member_type_ordinal
             FROM resolved
         )");
 
@@ -1123,16 +1130,16 @@ namespace ghidrasql::entities {
         db.exec(R"(
             CREATE VIEW IF NOT EXISTS types_enum_values AS
             SELECT
-                COALESCE(t.ordinal, CAST(NULLIF(e.type_id, '') AS INTEGER), 0) AS type_ordinal,
-                COALESCE(t.name, e.type_id) AS type_name,
+                CAST(COALESCE(t.ordinal, CAST(NULLIF(e.type_id, '') AS INTEGER), 0) AS INTEGER) AS type_ordinal,
+                CAST(COALESCE(t.name, e.type_id) AS TEXT) AS type_name,
                 e.ordinal AS value_index,
                 e.name AS value_name,
                 e.value AS value,
-                CASE
+                CAST(CASE
                     WHEN e.value < 0 THEN 0
                     ELSE e.value
-                END AS uvalue,
-                '' AS comment
+                END AS INTEGER) AS uvalue,
+                CAST('' AS TEXT) AS comment
             FROM type_enum_members e
             LEFT JOIN types t ON t.type_id = e.type_id
         )");
@@ -1233,9 +1240,9 @@ namespace ghidrasql::entities {
                 ordinal,
                 name,
                 declaration AS type,
-                CASE WHEN lower(kind) = 'struct' THEN 1 ELSE 0 END AS is_struct,
-                CASE WHEN lower(kind) = 'enum' THEN 1 ELSE 0 END AS is_enum,
-                CASE WHEN lower(kind) IN ('typedef', 'alias') THEN 1 ELSE 0 END AS is_typedef
+                CAST(CASE WHEN lower(kind) = 'struct' THEN 1 ELSE 0 END AS INTEGER) AS is_struct,
+                CAST(CASE WHEN lower(kind) = 'enum' THEN 1 ELSE 0 END AS INTEGER) AS is_enum,
+                CAST(CASE WHEN lower(kind) IN ('typedef', 'alias') THEN 1 ELSE 0 END AS INTEGER) AS is_typedef
             FROM types
         )");
 
@@ -1244,7 +1251,7 @@ namespace ghidrasql::entities {
             WITH function_entities AS (
                 SELECT
                     f.name AS name,
-                    'function' AS kind,
+                    CAST('function' AS TEXT) AS kind,
                     f.addr AS addr,
                     CAST(NULL AS INTEGER) AS ordinal,
                     CAST(NULL AS TEXT) AS parent_name,
@@ -1254,7 +1261,7 @@ namespace ghidrasql::entities {
             label_entities AS (
                 SELECT
                     n.name AS name,
-                    'label' AS kind,
+                    CAST('label' AS TEXT) AS kind,
                     n.addr AS addr,
                     CAST(NULL AS INTEGER) AS ordinal,
                     CAST(NULL AS TEXT) AS parent_name,
@@ -1265,7 +1272,7 @@ namespace ghidrasql::entities {
             segment_entities AS (
                 SELECT
                     s.name AS name,
-                    'segment' AS kind,
+                    CAST('segment' AS TEXT) AS kind,
                     s.start_addr AS addr,
                     CAST(NULL AS INTEGER) AS ordinal,
                     CAST(NULL AS TEXT) AS parent_name,
@@ -1275,10 +1282,10 @@ namespace ghidrasql::entities {
             type_entities AS (
                 SELECT
                     t.name AS name,
-                    CASE
+                    CAST(CASE
                         WHEN lower(t.kind) IN ('struct', 'union', 'enum') THEN lower(t.kind)
                         ELSE 'type'
-                    END AS kind,
+                    END AS TEXT) AS kind,
                     CAST(NULL AS INTEGER) AS addr,
                     COALESCE(CAST(NULLIF(t.type_id, '') AS INTEGER), 0) AS ordinal,
                     CAST(NULL AS TEXT) AS parent_name,
@@ -1288,7 +1295,7 @@ namespace ghidrasql::entities {
             member_entities AS (
                 SELECT
                     tm.member_name AS name,
-                    'member' AS kind,
+                    CAST('member' AS TEXT) AS kind,
                     CAST(NULL AS INTEGER) AS addr,
                     tm.type_ordinal AS ordinal,
                     tm.type_name AS parent_name,
@@ -1298,7 +1305,7 @@ namespace ghidrasql::entities {
             enum_member_entities AS (
                 SELECT
                     te.value_name AS name,
-                    'enum_member' AS kind,
+                    CAST('enum_member' AS TEXT) AS kind,
                     CAST(NULL AS INTEGER) AS addr,
                     te.type_ordinal AS ordinal,
                     te.type_name AS parent_name,
@@ -1336,7 +1343,7 @@ namespace ghidrasql::entities {
             SELECT
                 s.sig_id,
                 s.owner_addr AS func_addr,
-                COALESCE(NULLIF(s.name, ''), printf('sub_%X', s.owner_addr)) AS func_name,
+                CAST(COALESCE(NULLIF(s.name, ''), printf('sub_%X', s.owner_addr)) AS TEXT) AS func_name,
                 s.prototype,
                 s.calling_convention,
                 s.return_type,
@@ -1349,7 +1356,7 @@ namespace ghidrasql::entities {
             CREATE VIEW IF NOT EXISTS function_params_expanded AS
             SELECT
                 p.func_addr,
-                COALESCE(f.name, printf('sub_%X', p.func_addr)) AS func_name,
+                CAST(COALESCE(f.name, printf('sub_%X', p.func_addr)) AS TEXT) AS func_name,
                 p.ordinal,
                 p.param_name,
                 p.param_type,
@@ -1363,27 +1370,27 @@ namespace ghidrasql::entities {
         db.exec(R"(
             CREATE VIEW IF NOT EXISTS function_frame_layout AS
             WITH local_agg AS (
-                SELECT func_addr, COUNT(*) AS local_count, COALESCE(SUM(size), 0) AS local_bytes
+                SELECT func_addr, CAST(COUNT(*) AS INTEGER) AS local_count, CAST(COALESCE(SUM(size), 0) AS INTEGER) AS local_bytes
                 FROM function_locals
                 GROUP BY func_addr
             ),
             param_agg AS (
-                SELECT func_addr, COUNT(*) AS param_count
+                SELECT func_addr, CAST(COUNT(*) AS INTEGER) AS param_count
                 FROM function_params
                 GROUP BY func_addr
             )
             SELECT
                 fr.func_addr,
-                COALESCE(f.name, printf('sub_%X', fr.func_addr)) AS func_name,
+                CAST(COALESCE(f.name, printf('sub_%X', fr.func_addr)) AS TEXT) AS func_name,
                 fr.frame_size,
                 fr.arg_size,
                 fr.local_size,
                 fr.saved_reg_size,
                 fr.stack_base_reg,
                 fr.has_frame_pointer,
-                COALESCE(pa.param_count, 0) AS param_count,
-                COALESCE(la.local_count, 0) AS local_count,
-                COALESCE(la.local_bytes, 0) AS local_bytes
+                CAST(COALESCE(pa.param_count, 0) AS INTEGER) AS param_count,
+                CAST(COALESCE(la.local_count, 0) AS INTEGER) AS local_count,
+                CAST(COALESCE(la.local_bytes, 0) AS INTEGER) AS local_bytes
             FROM function_frames fr
             LEFT JOIN funcs f ON f.addr = fr.func_addr
             LEFT JOIN param_agg pa ON pa.func_addr = fr.func_addr
@@ -1395,7 +1402,7 @@ namespace ghidrasql::entities {
             CREATE VIEW IF NOT EXISTS stack_var_layout AS
             SELECT
                 s.func_addr,
-                COALESCE(f.name, printf('sub_%X', s.func_addr)) AS func_name,
+                CAST(COALESCE(f.name, printf('sub_%X', s.func_addr)) AS TEXT) AS func_name,
                 s.var_id,
                 s.name,
                 s.var_type,
@@ -1413,10 +1420,10 @@ namespace ghidrasql::entities {
             CREATE VIEW IF NOT EXISTS register_var_summary AS
             SELECT
                 r.func_addr,
-                COALESCE(f.name, printf('sub_%X', r.func_addr)) AS func_name,
+                CAST(COALESCE(f.name, printf('sub_%X', r.func_addr)) AS TEXT) AS func_name,
                 r.reg_name,
-                COUNT(*) AS var_count,
-                SUM(CASE WHEN r.is_param = 1 THEN 1 ELSE 0 END) AS param_count
+                CAST(COUNT(*) AS INTEGER) AS var_count,
+                CAST(SUM(CASE WHEN r.is_param = 1 THEN 1 ELSE 0 END) AS INTEGER) AS param_count
             FROM register_vars r
             LEFT JOIN funcs f ON f.addr = r.func_addr
             GROUP BY r.func_addr, f.name, r.reg_name
@@ -1427,11 +1434,11 @@ namespace ghidrasql::entities {
             CREATE VIEW IF NOT EXISTS function_chunks_detailed AS
             SELECT
                 c.func_addr,
-                COALESCE(f.name, printf('sub_%X', c.func_addr)) AS func_name,
+                CAST(COALESCE(f.name, printf('sub_%X', c.func_addr)) AS TEXT) AS func_name,
                 c.chunk_id,
                 c.start_addr,
                 c.end_addr,
-                (c.end_addr - c.start_addr) AS chunk_size,
+                CAST((c.end_addr - c.start_addr) AS INTEGER) AS chunk_size,
                 c.chunk_kind,
                 c.is_primary
             FROM function_chunks c
@@ -1443,11 +1450,11 @@ namespace ghidrasql::entities {
             CREATE VIEW IF NOT EXISTS tail_call_edges AS
             SELECT
                 t.src_func_addr,
-                COALESCE(sf.name, printf('sub_%X', t.src_func_addr)) AS src_func_name,
+                CAST(COALESCE(sf.name, printf('sub_%X', t.src_func_addr)) AS TEXT) AS src_func_name,
                 t.call_site,
                 t.dst_addr,
                 t.dst_func_addr,
-                COALESCE(df.name, printf('sub_%X', t.dst_func_addr)) AS dst_func_name,
+                CAST(COALESCE(df.name, printf('sub_%X', t.dst_func_addr)) AS TEXT) AS dst_func_name,
                 t.tail_kind
             FROM tail_calls t
             LEFT JOIN funcs sf ON sf.addr = t.src_func_addr
@@ -1478,7 +1485,7 @@ namespace ghidrasql::entities {
                 r.reloc_type,
                 r.width,
                 r.symbol_name,
-                COALESCE(n.name, r.symbol_name, printf('sub_%X', r.target_addr)) AS target_name
+                CAST(COALESCE(n.name, r.symbol_name, printf('sub_%X', r.target_addr)) AS TEXT) AS target_name
             FROM relocations r
             LEFT JOIN names n ON n.addr = r.target_addr
             ORDER BY r.addr
@@ -1488,10 +1495,10 @@ namespace ghidrasql::entities {
             CREATE VIEW IF NOT EXISTS constant_hotspots AS
             SELECT
                 c.func_addr,
-                COALESCE(f.name, printf('sub_%X', c.func_addr)) AS func_name,
-                COUNT(*) AS constant_count,
-                MIN(c.value) AS min_value,
-                MAX(c.value) AS max_value
+                CAST(COALESCE(f.name, printf('sub_%X', c.func_addr)) AS TEXT) AS func_name,
+                CAST(COUNT(*) AS INTEGER) AS constant_count,
+                CAST(MIN(c.value) AS INTEGER) AS min_value,
+                CAST(MAX(c.value) AS INTEGER) AS max_value
             FROM constants c
             LEFT JOIN funcs f ON f.addr = c.func_addr
             GROUP BY c.func_addr, f.name
@@ -1517,8 +1524,8 @@ namespace ghidrasql::entities {
                 domain,
                 addr,
                 func_addr,
-                LENGTH(text) AS text_len,
-                substr(text, 1, 120) AS preview
+                CAST(LENGTH(text) AS INTEGER) AS text_len,
+                CAST(substr(text, 1, 120) AS TEXT) AS preview
             FROM text_index
         )");
 
@@ -1527,9 +1534,9 @@ namespace ghidrasql::entities {
             SELECT
                 term,
                 domain,
-                COUNT(*) AS doc_hits,
-                SUM(hit_count) AS total_hits,
-                MAX(rank) AS best_rank
+                CAST(COUNT(*) AS INTEGER) AS doc_hits,
+                CAST(SUM(hit_count) AS INTEGER) AS total_hits,
+                CAST(MAX(rank) AS REAL) AS best_rank
             FROM search_index
             GROUP BY term, domain
             ORDER BY total_hits DESC, term
@@ -1555,9 +1562,9 @@ namespace ghidrasql::entities {
                 xi.to_addr,
                 xi.kind,
                 xi.src_func_addr,
-                COALESCE(sf.name, printf('sub_%X', xi.src_func_addr)) AS src_func_name,
+                CAST(COALESCE(sf.name, printf('sub_%X', xi.src_func_addr)) AS TEXT) AS src_func_name,
                 xi.dst_func_addr,
-                COALESCE(df.name, printf('sub_%X', xi.dst_func_addr)) AS dst_func_name,
+                CAST(COALESCE(df.name, printf('sub_%X', xi.dst_func_addr)) AS TEXT) AS dst_func_name,
                 xi.is_code,
                 xi.is_data
             FROM xref_index xi
@@ -1569,7 +1576,7 @@ namespace ghidrasql::entities {
             CREATE VIEW IF NOT EXISTS xref_out_summary AS
             SELECT
                 src_func_addr AS func_addr,
-                COUNT(*) AS xref_out
+                CAST(COUNT(*) AS INTEGER) AS xref_out
             FROM xref_index
             WHERE src_func_addr != 0
             GROUP BY src_func_addr
@@ -1579,7 +1586,7 @@ namespace ghidrasql::entities {
             CREATE VIEW IF NOT EXISTS cfg_edges_detailed AS
             SELECT
                 c.func_addr,
-                COALESCE(f.name, printf('sub_%X', c.func_addr)) AS func_name,
+                CAST(COALESCE(f.name, printf('sub_%X', c.func_addr)) AS TEXT) AS func_name,
                 c.from_addr,
                 c.to_addr,
                 c.edge_type
@@ -1592,10 +1599,10 @@ namespace ghidrasql::entities {
             CREATE VIEW IF NOT EXISTS loop_summary AS
             SELECT
                 l.func_addr,
-                COALESCE(f.name, printf('sub_%X', l.func_addr)) AS func_name,
-                COUNT(*) AS loop_count,
-                MAX(l.depth) AS max_depth,
-                COALESCE(SUM(l.block_count), 0) AS total_loop_blocks
+                CAST(COALESCE(f.name, printf('sub_%X', l.func_addr)) AS TEXT) AS func_name,
+                CAST(COUNT(*) AS INTEGER) AS loop_count,
+                CAST(MAX(l.depth) AS INTEGER) AS max_depth,
+                CAST(COALESCE(SUM(l.block_count), 0) AS INTEGER) AS total_loop_blocks
             FROM loops l
             LEFT JOIN funcs f ON f.addr = l.func_addr
             GROUP BY l.func_addr, f.name
@@ -1606,10 +1613,10 @@ namespace ghidrasql::entities {
             CREATE VIEW IF NOT EXISTS switch_summary AS
             SELECT
                 s.func_addr,
-                COALESCE(f.name, printf('sub_%X', s.func_addr)) AS func_name,
-                COUNT(*) AS switch_sites,
-                COALESCE(MAX(s.case_count), 0) AS max_cases,
-                COALESCE(AVG(s.case_count), 0.0) AS avg_cases
+                CAST(COALESCE(f.name, printf('sub_%X', s.func_addr)) AS TEXT) AS func_name,
+                CAST(COUNT(*) AS INTEGER) AS switch_sites,
+                CAST(COALESCE(MAX(s.case_count), 0) AS INTEGER) AS max_cases,
+                CAST(COALESCE(AVG(s.case_count), 0.0) AS REAL) AS avg_cases
             FROM switch_tables s
             LEFT JOIN funcs f ON f.addr = s.func_addr
             GROUP BY s.func_addr, f.name
@@ -1620,13 +1627,13 @@ namespace ghidrasql::entities {
             CREATE VIEW IF NOT EXISTS dominator_tree AS
             SELECT
                 d.func_addr,
-                COALESCE(f.name, printf('sub_%X', d.func_addr)) AS func_name,
+                CAST(COALESCE(f.name, printf('sub_%X', d.func_addr)) AS TEXT) AS func_name,
                 d.node_addr,
-                COALESCE(nn.name, printf('loc_%X', d.node_addr)) AS node_name,
+                CAST(COALESCE(nn.name, printf('loc_%X', d.node_addr)) AS TEXT) AS node_name,
                 d.idom_addr,
-                CASE WHEN d.idom_addr IS NULL THEN NULL
+                CAST(CASE WHEN d.idom_addr IS NULL THEN NULL
                      ELSE COALESCE(inm.name, printf('loc_%X', d.idom_addr))
-                END AS idom_name,
+                END AS TEXT) AS idom_name,
                 d.depth,
                 d.is_entry
             FROM dominators d
@@ -1640,13 +1647,13 @@ namespace ghidrasql::entities {
             CREATE VIEW IF NOT EXISTS post_dominator_tree AS
             SELECT
                 pd.func_addr,
-                COALESCE(f.name, printf('sub_%X', pd.func_addr)) AS func_name,
+                CAST(COALESCE(f.name, printf('sub_%X', pd.func_addr)) AS TEXT) AS func_name,
                 pd.node_addr,
-                COALESCE(nn.name, printf('loc_%X', pd.node_addr)) AS node_name,
+                CAST(COALESCE(nn.name, printf('loc_%X', pd.node_addr)) AS TEXT) AS node_name,
                 pd.ipdom_addr,
-                CASE WHEN pd.ipdom_addr IS NULL THEN NULL
+                CAST(CASE WHEN pd.ipdom_addr IS NULL THEN NULL
                      ELSE COALESCE(pinm.name, printf('loc_%X', pd.ipdom_addr))
-                END AS ipdom_name,
+                END AS TEXT) AS ipdom_name,
                 pd.depth,
                 pd.is_exit
             FROM post_dominators pd
@@ -1671,7 +1678,7 @@ namespace ghidrasql::entities {
                 s.string_ref_count,
                 s.token_count,
                 s.hotness_score,
-                DENSE_RANK() OVER (ORDER BY s.hotness_score DESC, s.func_addr) AS hot_rank
+                CAST(DENSE_RANK() OVER (ORDER BY s.hotness_score DESC, s.func_addr) AS INTEGER) AS hot_rank
             FROM function_metrics_scored s
         )");
 
@@ -1743,7 +1750,7 @@ namespace ghidrasql::entities {
         db.exec(R"(
             CREATE VIEW IF NOT EXISTS ir_operands AS
             SELECT func_addr, op_seq, operand_index, role,
-                   NULLIF(kind, '') AS kind, space AS text, offset AS value, size
+                   CAST(NULLIF(kind, '') AS TEXT) AS kind, space AS text, offset AS value, size
             FROM pcode_varnodes
         )");
 
@@ -1751,7 +1758,7 @@ namespace ghidrasql::entities {
         // used when a query does not constrain maturity (high). is_ssa=1 only for high.
         db.exec(R"(
             CREATE VIEW IF NOT EXISTS ir_maturities AS
-            SELECT 'raw'  AS maturity, 'raw' AS stage, 0 AS ordinal, 0 AS is_default, 0 AS is_ssa
+            SELECT CAST('raw' AS TEXT)  AS maturity, CAST('raw' AS TEXT) AS stage, CAST(0 AS INTEGER) AS ordinal, CAST(0 AS INTEGER) AS is_default, CAST(0 AS INTEGER) AS is_ssa
             UNION ALL SELECT 'high', 'ssa', 1, 1, 1
         )");
     }

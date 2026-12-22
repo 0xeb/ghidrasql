@@ -4,6 +4,8 @@
 
 # ghidrasql
 
+**Ask your AI agent about any binary in Ghidra, in plain English. It answers from the live project.**
+
 <p align="center">
   <a href="https://github.com/0xeb/ghidrasql/releases/latest"><img alt="Download ghidrasql" src="https://img.shields.io/badge/Download-ghidrasql-1e6fd9?style=for-the-badge"></a>
   <a href="https://paypal.me/EliasBachaalany"><img alt="Donate with PayPal" src="https://img.shields.io/badge/Donate-PayPal-0070e0?style=for-the-badge&logo=paypal&logoColor=white"></a>
@@ -11,508 +13,263 @@
   <a href="https://github.com/0xeb/ghidrasql"><img alt="Star ghidrasql on GitHub" src="https://img.shields.io/github/stars/0xeb/ghidrasql?style=for-the-badge&logo=github&label=Star&color=24292f"></a>
 </p>
 
-SQL interface for Ghidra program databases. Query functions, cross-references, types, decompilation output, and more using standard SQL.
+> [!TIP]
+> **You don't need to know SQL.** Ask in plain English — *"what does this binary do?"*, *"who calls `parse_header`?"*, *"rename these functions and fix their prototypes"*, *"what am I looking at in Ghidra?"*. Your agent writes and runs the SQL for you. You can also write SQL directly in the REPL, scripts, HTTP API, or MCP server anytime.
 
-Virtual-table materialisation is query scoped: rows and derived indexes may be
-retained while one SQL statement executes, then are discarded with its cursor.
-No analysis-result cache is reused by a later statement, so read freshness does
-not depend on revision tokens or manual invalidation.
+> [!NOTE]
+> **ghidrasql exports nothing.** It is a live SQLite virtual-table interface on top of Ghidra via [libghidra](https://github.com/0xeb/libghidra). Every read queries your live Ghidra program (with no stale analysis cache across statements), and every `UPDATE` / `INSERT` / `DELETE` writes straight back to Ghidra.
 
-## Prebuilt seed — no toolchain, no compiling (fastest)
+## What you get
 
-One archive with the Linux CLI and the `LibGhidraHost` Ghidra extension already built by
-CI. Nothing here needs a compiler, CMake, or Gradle. The URL always points at the newest
-release:
+- **115 tables, 78 views, 23 SQL functions** covering functions, disassembly, CFG, xrefs, call graphs, strings, memory bytes, types, Decompiler pseudocode/locals/tokens, P-code IR, analyzers, and transactions — read and write.
+- **Headless, GUI launch, or live GUI attach**: analyze binaries in the background (`--ghidra --binary`), launch Ghidra's GUI (`--gui`), or connect to an already-open Ghidra window (`ghidrasql instances` + `--url`).
+- **Live GUI context (`/look`)**: `SELECT get_ui_context_json()` snapshots the active Ghidra view, open panes, cursor address/function/memory block, Decompiler C line/token, selection, and highlight.
+- **Clickable answers & GUI navigation (`ghidrasql://`)**: generate validated deep links with `deep_links`, jump Ghidra's GUI with `ghidra_open_link()`, or register a per-user OS click handler (`ghidrasql link register`).
+- **Built for AI agents**: works with Claude Code, Copilot CLI, Codex, MCP clients (`--mcp`), and HTTP (`--http`). Pair it with **[ghidrasql-skills][gss]** (`connect`, `look`, `deep-links`, `analysis`, `decompiler`, `annotations`, `types`, `xrefs`, `re-source`, and more).
+- **Optional durable sidecar store (`--state-dir`)**: persist notes, triage metadata (`state_kv`), and durable collections in a standalone `state.sqlite` without touching your Ghidra `.gpr` project.
+
+[gss]: https://github.com/0xeb/ghidrasql-skills
+
+---
+
+## Fastest Start: Prebuilt Linux Seed (no compiler needed)
+
+One archive with the Linux `ghidrasql` CLI and the `LibGhidraHost` Ghidra extension already built by CI. Nothing here needs a compiler, CMake, or Gradle:
 
 ```bash
 curl -L --retry 5 --fail -o ghidrasql-seed.zip \
   https://github.com/0xeb/ghidrasql/releases/latest/download/ghidrasql-seed-linux-x86_64.zip
 unzip -q ghidrasql-seed.zip && cd ghidrasql-seed-linux-x86_64
 
-./scripts/bootstrap-runtime.sh        # one-time: fetch + verify Ghidra and a JDK
+./scripts/bootstrap-runtime.sh        # one-time: fetch + SHA-256 verify Ghidra 12.2 and JDK 25
 ./scripts/run-headless.sh /bin/ls     # import, analyze, serve SQL on :8081
 ./scripts/query.sh 'SELECT COUNT(*) AS n FROM funcs;'
 ```
 
-The CLI and extension ship prebuilt; the bootstrap downloads only Ghidra and a Temurin
-JDK, both pinned and SHA-256 verified. Every release is built and self-tested by CI —
-it must analyze a real binary and answer a query before it is published. Linux x86-64
-today; use the source install below on other platforms.
+Every release seed is self-tested by CI against a real binary before publishing. Handing setup to an agent? Point it at [`seed/chatgpt-work-install-prompt.md`](seed/chatgpt-work-install-prompt.md).
 
-Handing this to an agent? Give it
-[`seed/chatgpt-work-install-prompt.md`](seed/chatgpt-work-install-prompt.md) — a runbook
-with a verification gate at every step, and the known pitfalls written down.
+## Install from Source (Windows / macOS / Linux)
 
-## Install with an AI agent (from source)
+### Option A — Let an AI coding agent drive it
 
-If you need a platform with no prebuilt seed, the fastest way to get `ghidrasql`
-running end-to-end is to point an AI coding
-agent (Claude Code, Cursor, Codex, Aider, etc.) at the bundled installer
-prompt:
+Point Claude Code, Copilot CLI, Cursor, or Codex at [`install-prompt.md`](install-prompt.md) (a self-contained runbook with verification gates at every step), and install the companion **[ghidrasql-skills][gss]** plugin pack.
 
-> [`install-prompt.md`](install-prompt.md)
+### Option B — Build it yourself
 
-It is a self-contained runbook with explicit verification gates at every
-step — preflight checks, building `libghidra`, installing the
-`LibGhidraHost` Ghidra extension, building `ghidrasql`, and a first live
-query. Hand it to your agent and let it drive the install; intervene only
-if a gate reports a failure.
-
-You will also want the companion **[ghidrasql-skills][gss]** plugin pack —
-a set of focused agent skills (`analysis`, `annotations`, `connect`,
-`debugger`, `decompiler`, `disassembly`, `functions`, `re-source`, `types`,
-`xrefs`, `ui-context`, `data`, …) that turn `ghidrasql` into a usable
-SQL-driven RE workflow inside your agent. Install it the same way: point
-the agent at the skills repo and let it register the skills.
-
-[gss]: https://github.com/0xeb/ghidrasql-skills
-
-If you would rather drive the build yourself, see **Get Running** below.
-
-## Get Running
-
-### Quickstart
-
-The most reliable path is:
-
-1. Install `LibGhidraHost` from `libghidra/ghidra-extension`.
-2. Start a live `libghidra` host from Ghidra GUI or headless.
-3. Build `ghidrasql` in `Release`.
-4. First connect with `ghidrasql --url http://127.0.0.1:18080 -q "SELECT COUNT(*) FROM funcs"`.
-5. Then exercise structured annotation flows by querying `decomp_lvars` / `function_locals`,
-   capturing the canonical `local_id`, and using that exact value for rename/retype updates.
-
-### Prerequisites
-
-- [Ghidra](https://ghidra-sre.org/) distribution (12.1+) and JDK 21
-- [libghidra](https://github.com/0xeb/libghidra) -- provides the `LibGhidraHost` extension and C++ SDK
-- C++20 compiler (Visual Studio 2022, GCC 12+, or Clang 15+)
-- CMake 3.26+
-- Gradle (for building the Ghidra extension)
-
-### 1. Clone both repos
+**Prerequisites**: [Ghidra 12.2+](https://ghidra-sre.org/), JDK 25, Gradle 9.1+, CMake 3.26+, a C++20 compiler (MSVC 2022+, GCC 12+, or Clang 15+), and [libghidra](https://github.com/0xeb/libghidra).
 
 ```bash
+# 1. Clone libghidra and ghidrasql side by side
 git clone https://github.com/0xeb/libghidra.git
 git clone https://github.com/0xeb/ghidrasql.git
-```
 
-### 2. Install the LibGhidraHost extension
-
-```bash
+# 2. Build and install the LibGhidraHost extension into your Ghidra distribution
 cd libghidra/ghidra-extension
-gradle installExtension -PGHIDRA_INSTALL_DIR=/path/to/ghidra_dist
-cd ../../..
-```
+gradle installExtension -PGHIDRA_INSTALL_DIR=/path/to/ghidra_12.2_PUBLIC
+cd ../../ghidrasql
 
-**Enable the plugin in the Ghidra GUI** — only needed for the *connect-to-GUI* workflow
-(`ghidrasql --url …`); the headless `--binary` path does not need it.
-
-1. In the CodeBrowser, open **File → Configure**.
-2. In the **Ghidra Core** group click **Configure**, search for **libghidra**, check
-   **LibGhidraHostPlugin**, then **OK**.
-3. Start the host from **Tools → libghidra Host → Start Server…** (default port `18080`;
-   **Stop Server** and **Status** are in the same menu).
-
-If the plugin doesn't appear right after installing the extension, clear Ghidra's OSGi
-bundle cache (`~/Library/ghidra/<version>/osgi/` on macOS, `~/.ghidra/.../osgi/` on
-Linux/Windows) and restart Ghidra.
-
-### 3. Build ghidrasql
-
-```bash
-cd ghidrasql
-cmake -B build -G "Visual Studio 17 2022" -DGHIDRASQL_LIBGHIDRA_DIR=../libghidra/cpp
+# 3. Build ghidrasql (HTTP client only — no Ghidra source tree needed)
+cmake -B build -DGHIDRASQL_LIBGHIDRA_DIR=../libghidra/cpp
 cmake --build build --config Release
 ```
 
-`ghidrasql` only needs `libghidra`'s HTTP client, not its offline/local backend, so
-you do not need to set `GHIDRA_SOURCE_DIR` for this build.
+**To attach to an interactive Ghidra GUI** (not needed for headless `--binary` mode):
+1. In Ghidra CodeBrowser: **File → Configure → Ghidra Core → Configure**, enable **LibGhidraHostPlugin**, click **OK**.
+2. Start the server via **Tools → libghidra Host → Start Server…** (default port `18080`).
+*(If the plugin doesn't appear immediately, clear Ghidra's OSGi cache and restart Ghidra.)*
 
-`GHIDRASQL_LIBGHIDRA_DIR` may point either to:
-- a `libghidra/cpp/` source tree, or
-- a `libghidra` install prefix / package directory that provides `find_package(libghidra CONFIG)`
+---
 
-Output: `build/bin/Release/ghidrasql.exe`
-
-### 4. Run your first query
+## Ways to Connect
 
 ```bash
-ghidrasql --ghidra /path/to/ghidra_dist \
-  --binary target.exe \
-  --project ./projects --project-name demo \
-  -q "SELECT name, addr, size FROM funcs ORDER BY size DESC LIMIT 10"
-```
-
-This imports the binary, runs full Ghidra analysis, executes your query, saves the project, and shuts down. First run takes a few minutes (analysis); subsequent runs with the same `--project` reuse the existing analysis.
-
-> **Input file**: `--binary <path>` accepts a raw binary (`.exe`/`.dll`/firmware/etc.) and runs Ghidra's headless importer on it. You do **not** need to pre-build a Ghidra project — `ghidrasql --binary raw.exe --project ./proj ...` creates the project and imports the program in one shot. To reopen an already-imported program in an existing project, use `--program <name>` instead of `--binary <path>`.
->
-> **Library loading**: imports **skip loading external system libraries by default** (kernel32, CRT, …) so imports stay fast. Imports referenced by name still resolve; only imports-by-*ordinal* show as ordinals rather than names. Pass **`--load-libraries`** to load and link them (slower, and pulls the libraries into the project).
-
-## Quick Start Examples
-
-```bash
-# One-shot query (headless: import, analyze, query, shutdown)
-ghidrasql --ghidra /path/to/ghidra_dist \
+# 1. Headless: import a raw binary, analyze, query, save, and exit
+ghidrasql --ghidra /path/to/ghidra_12.2_PUBLIC \
   --binary target.exe --project ./proj --project-name demo \
-  -q "SELECT name, addr FROM funcs LIMIT 10"
+  -q "SELECT name, hex(addr), size FROM funcs ORDER BY size DESC LIMIT 10"
 
-# Interactive REPL
-ghidrasql --ghidra /path/to/ghidra_dist \
-  --binary target.exe --project ./proj --project-name demo -i
+# 2. Reopen an existing project program without re-analyzing (REPL or HTTP)
+ghidrasql --ghidra /path/to/ghidra_12.2_PUBLIC \
+  --project ./proj --project-name demo --program /target.exe --no-analyze --http
 
-# Reopen existing project (no re-analysis)
-ghidrasql --ghidra /path/to/ghidra_dist \
-  --project ./proj --project-name demo --program target.exe --no-analyze -i
+# 3. Launch Ghidra's GUI on an existing project and keep it running
+ghidrasql --gui --ghidra "$GHIDRA_INSTALL_DIR" \
+  --project ./proj --project-name demo --program /target.exe -i
 
-# Connect to already-running Ghidra (GUI with LibGhidraHost enabled)
+# 4. Discover and attach to an already-running Ghidra GUI
+ghidrasql instances
 ghidrasql --url http://127.0.0.1:18080 -i
 
-# Start an HTTP API server for programmatic access
-ghidrasql --ghidra /path/to/ghidra_dist \
-  --binary target.exe --project ./proj --project-name demo \
-  --http --port 8081
-
-# Then query it: curl -X POST http://localhost:8081/query --data-binary "SELECT * FROM funcs LIMIT 5"
-
-# Cancel an in-flight query (the explicit empty body supplies Content-Length: 0)
-curl -X POST -d '' http://localhost:8081/cancel
-
-# Managed HTTP sessions can import/list/open project programs without restart
-curl http://localhost:8081/project/programs
-curl -X POST http://localhost:8081/project/open --json '{"program_path":"/target.exe"}'
+# 5. Serve MCP for AI clients (random port with --mcp 0, or pinned port)
+ghidrasql --url http://127.0.0.1:18080 --mcp 0
 ```
+
+> **Imports & libraries**: `--binary` accepts raw binaries (`.exe`, `.dll`, ELF, Mach-O, firmware) and skips loading external system libraries by default for speed; pass `--load-libraries` to link them, and `--analyzers-off` / `--analyzers-on` to tune analyzers at import time.
+
+---
+
+## Live GUI Context (`/look`) and `ghidrasql://` Deep Links
+
+When attached to a Ghidra GUI running `LibGhidraHostPlugin` (`--gui` or `--url`):
+
+```sql
+-- Snapshot what is currently on screen (focused view, open panes, cursor, Decompiler C line/token, selection, highlight)
+SELECT get_ui_context_json();
+
+-- Generate clickable ghidrasql:// deep links (collision-free with Ghidra's ghidra:// server URLs)
+SELECT f.name, hex(f.addr) AS addr, dl.uri
+FROM funcs f
+JOIN deep_links dl ON dl.resource = 'functions' AND dl.addr = f.addr AND dl.view = 'decompiler'
+ORDER BY f.size DESC LIMIT 10;
+
+-- Jump the connected Ghidra GUI directly to a deep link
+SELECT ghidra_open_link(dl.uri)
+FROM deep_links dl
+WHERE dl.resource = 'functions' AND dl.addr = 0x401000 AND dl.valid = 1;
+```
+
+Register a per-user OS click handler so clicking `[main](ghidrasql://...)` in terminals, editors, or chat windows jumps Ghidra straight to that function or view:
+
+```bash
+ghidrasql link register          # Windows HKCU / Linux xdg-mime / macOS .app
+ghidrasql link status            # check registration
+ghidrasql instances              # list running Ghidra GUI LibGhidraHost instances
+ghidrasql link open -- 'ghidrasql://open/functions?rva=0x1130&view=decompiler'
+```
+
+*(In headless mode, `get_ui_context_json()` cleanly returns `{"available":false,...}` rather than an error, and `ghidra_open_link()` is gated off unless explicitly opted in via `runtime_settings`.)*
+
+---
 
 ## Example Queries
 
 ```sql
--- Functions sorted by size
-SELECT name, addr, size FROM funcs ORDER BY size DESC LIMIT 20;
+-- Program overview (canonical xsql-family key/value table: summary, processor, filetype, sha256, image_base, ...)
+SELECT * FROM binary;
 
--- Cross-references to an address
+-- Largest functions
+SELECT name, hex(addr) AS addr, size FROM funcs ORDER BY size DESC LIMIT 20;
+
+-- Cross-references to an address and named call graph
 SELECT * FROM xrefs WHERE to_addr = 0x401000;
+SELECT src_func_name, dst_func_name FROM callgraph_edges WHERE src_func_addr = 0x401000;
 
--- String references
-SELECT * FROM string_refs WHERE string_value LIKE '%password%';
-
--- Call graph
-SELECT src_func_name, dst_func_name FROM callgraph_edges LIMIT 50;
-
--- Decompile a function only when Ghidra produced an exact, completed result
+-- Exact Decompiler pseudocode (only completed non-fallback results)
 SELECT func_addr, prototype, text
 FROM pseudocode
-WHERE func_addr = 0x401000
-  AND completed = 1
-  AND is_fallback = 0;
+WHERE func_addr = 0x401000 AND completed = 1 AND is_fallback = 0;
 
--- Struct types with members
+-- Struct definitions and members
 SELECT t.name AS type_name, m.member_name, m.member_type, m.offset
-FROM types t JOIN type_members m ON t.name = m.type_name
+FROM types t JOIN type_members m ON t.name = m.parent_type_name
 WHERE t.kind = 'struct';
 
--- Memory hexdump
-SELECT * FROM memory_hexdump WHERE addr >= 0x401000 LIMIT 16;
+-- Write-through annotations directly into Ghidra
+UPDATE funcs SET name = 'parse_config' WHERE addr = 0x401000;
+UPDATE funcs SET prototype = 'int parse_config(char* path, Config* out)' WHERE addr = 0x401000;
+INSERT INTO comments (addr, comment, source) VALUES (0x401000, 'Parses startup config', 'eol');
 
--- Rename a function (write-through to Ghidra)
-UPDATE funcs SET name = 'my_main' WHERE addr = 0x401000;
+-- Rename/retype a Decompiler local using its canonical local_id
+SELECT local_id, role, name, type FROM decomp_lvars WHERE func_addr = 0x401000;
+UPDATE decomp_lvars SET name = 'cfg_path' WHERE func_addr = 0x401000 AND local_id = '<local_id>';
 
--- Rewrite a function signature
-UPDATE funcs SET prototype = 'int main(int argc, char** argv)' WHERE addr = 0x401000;
+-- Tune analyzers and run background analysis
+UPDATE program_options SET option_value = 'false'
+ WHERE option_scope = 'Analyzers' AND option_key LIKE 'Objective-C%';
+INSERT INTO analysis_passes(mode) VALUES ('all');
 
--- Optional periodic checkpoint; normal managed shutdown saves once by default
+-- Optional checkpoint (normal managed shutdown saves once automatically)
 SELECT save_database();
 ```
+
+---
+
+## Auxiliary Sidecar State Store (`--state-dir`)
+
+Keep investigation notes, JSON findings, or durable function collections in a separate owner-only `state.sqlite` without mutating Ghidra's `.gpr` project:
+
+```bash
+ghidrasql --url http://127.0.0.1:18080 --state-dir /path/to/case-state -i
+```
+
+```sql
+-- Check store status and registered subsystems ("kv", "collections")
+SELECT * FROM state_info;
+
+-- Persist arbitrary scoped key-value entries (value_type: text | json | int | blob_b64)
+INSERT OR REPLACE INTO state_kv(namespace, program_scope, key, value, value_type)
+VALUES ('triage', 'target.exe', '0x401000', '{"risk":"high","tag":"c2"}', 'json');
+
+SELECT key, value FROM state_kv WHERE namespace = 'triage';
+```
+
+Configure via `--state-dir` / `GHIDRASQL_STATE_DIR` and optional `--state-max-bytes` / `GHIDRASQL_STATE_MAX_BYTES` (`65536..64GiB`). When omitted, no files are created on disk.
+
+---
 
 ## CLI Reference
 
-### Connection (pick one)
+| Group | Flags / Commands | Description |
+|-------|------------------|-------------|
+| **Connection** | `--ghidra <path>`, `--gui`, `--url <url>` | Headless host, GUI launch, or attach to running `LibGhidraHost` (mutually exclusive) |
+| **Actions** | `-q <sql>`, `-f <file>`, `-i`, `--http`, `--mcp [port]` | One-shot query, script, REPL (default), HTTP server, or MCP SSE server |
+| **Program / Project** | `--binary <path>`, `--program <name>`, `--project <dir>`, `--project-name <name>`, `--list-project-programs` | Import raw binaries, reopen project programs, or list programs in a project |
+| **Analysis** | `--analyze`, `--no-analyze`, `--analyzers-off <pats>`, `--analyzers-on <pats>`, `--load-libraries` | Control analysis and external library loading |
+| **Lifecycle** | `--readonly`, `--fresh`, `--shutdown save\|discard\|none`, `--keep-host`, `--auto-save <sec>`, `--max-runtime <sec>` | Session safety, checkpointing, and exit policy |
+| **Network** | `--port <n>` (`8081`), `--bind <addr>` (`127.0.0.1`), `--auth <tok>`, `--rpc-port <n>`, `--rpc-timeout-ms <n>`, `--format table\|json` | HTTP/RPC ports, auth, timeouts, and output format |
+| **Sidecar State** | `--state-dir <path>`, `--state-max-bytes <n>` | Optional durable `state.sqlite` store (overrides `GHIDRASQL_STATE_*`) |
+| **GUI & Links** | `ghidrasql instances [--format json]`, `ghidrasql link register\|unregister\|status\|open` | Discover live Ghidra GUI instances and manage/open `ghidrasql://` links |
 
-| Flag | Description |
-|------|-------------|
-| `--ghidra <path>` | Ghidra distribution path (headless mode) |
-| `--url <url>` | Connect to running LibGhidraHost |
+**REPL commands**: `.tables`, `.schema <table>`, `.info`, `.save`, `.discard`, `.refresh`, `.http [start|stop]`, `.help`, `.quit`.
 
-### Actions
+**HTTP endpoints**: `GET /`, `/help`, `/status`, `/health`, `/health/deep`, `/project/active`, `/project/programs`, `/shutdown/status`; `POST /query`, `/refresh`, `/cancel`, `/shutdown`, `/project/open`, `/project/import`, `/project/close`.
 
-| Flag | Description |
-|------|-------------|
-| `-q, --query <sql>` | Execute query and exit |
-| `-f, --file <path>` | Execute SQL script and exit |
-| `-i, --interactive` | Interactive REPL (default when no action) |
-| `--http`, `--serve` | Start HTTP API server |
+---
 
-### Program/project
+## SQL Surface Overview
 
-| Flag | Description |
-|------|-------------|
-| `--binary <path>` | Raw binary (`.exe`/`.dll`/firmware/etc.) to import via headless analysis; repeatable for multi-binary projects. Imports skip external system libraries by default (see `--load-libraries`) |
-| `--program <name>` | Existing program inside the project — use to reopen what was already imported; for fresh imports use `--binary` |
-| `--project <dir>` | Project directory |
-| `--project-name <name>` | Project name |
-| `--analyze` | Run analysis (default for `--binary` imports). With `--program` (no `--binary`) or `--url`, an explicit `--analyze` re-runs a full analysis job before serving |
-| `--no-analyze` | Skip analysis |
-| `--analyzers-off <patterns>` | Turn Ghidra analyzers off for every `--binary` import before analysis runs. Comma-separated, case-insensitive; `*` makes a glob, otherwise a substring (e.g. `'Objective-C,Shared Return'`) |
-| `--analyzers-on <patterns>` | Turn analyzers on for every `--binary` import (applied after `--analyzers-off`) |
-| `--load-libraries` | Load/link external system libraries during `--binary` import (ordinal→name resolution). Off by default — slower, and pulls kernel32/CRT into the project |
-| `--readonly` | Read-only session |
+**115 public virtual tables**, **78 views**, and **23 SQL functions**. Run `.tables` or `SELECT type, name, ncol FROM pragma_table_list WHERE schema = 'main';` to inspect live.
 
-### Server/network
+| Category | Representative Tables |
+|----------|-----------------------|
+| **Functions & CFG** | `funcs`, `leaf_funcs`, `function_params`, `function_locals`, `function_frames`, `function_chunks`, `function_metrics`, `blocks`, `cfg_edges`, `loops`, `switch_tables`, `dominators`, `post_dominators` |
+| **Code & Memory** | `instructions`, `instruction_operands`, `segments`, `memory_blocks`, `memory_block_at`, `bytes`, `byte_search`, `data_items`, `relocations` |
+| **Symbols & Xrefs** | `names`, `primary_symbols`, `imports`, `entries`, `strings`, `xrefs`, `xref_index`, `call_edges`, `function_calls`, `string_refs`, `comments`, `bookmarks`, `breakpoints` |
+| **Types & Decompiler** | `types`, `type_members`, `type_enums`, `type_enum_members`, `type_unions`, `type_aliases`, `signatures`, `pseudocode`, `decomp_lvars`, `decomp_tokens`, `decomp_comments`, `pcode_ops`, `pcode_varnodes` |
+| **GUI & Deep Links** | `deep_links`, `deep_link_parse`, `ghidra_instances` + `get_ui_context_json()`, `ghidra_open_link(uri)` |
+| **Program & State** | `program_info`, `binary`, `project_files`, `project_programs`, `program_options`, `analysis_passes`, `transactions`, `runtime_settings`, `state_info`, `state_kv` |
+| **Collections & Indexing** | `function_scan`, `function_indexes`, `function_queries`, `function_query_rows`, `query_sets`, `collection_partitions`, `collection_buckets`, `collection_intents`, `collection_jobs` |
 
-| Flag | Description |
-|------|-------------|
-| `--port <n>` | HTTP port (default: 8081) |
-| `--bind <addr>` | Bind address (default: 127.0.0.1) |
-| `--auth <token>` | Bearer auth token |
+**Selected Views**: `callers`, `callees`, `callgraph_edges`, `disasm_blocks`, `disasm_calls`, `memory_hexdump`, `ctree`, `ctree_v_calls`, `ctree_lvars`, `ir_ops`, `ir_operands`, `ir_maturities`, `ir_v_*`, `types_v_structs`, `string_hotspots`.
 
-### Lifecycle (headless)
+For bound HTTP queries (`xsql.bound-query.v1`), query pushdown guarantees, asynchronous function indexes, guarded mutation receipts, durable collections, and C++ embedding (`<ghidrasql/ghidrasql.hpp>`), see **[docs/protocol-and-capabilities.md](docs/protocol-and-capabilities.md)**.
 
-| Flag | Description |
-|------|-------------|
-| `--shutdown <mode>` | save\|discard\|none (default: save; discard when --readonly) |
-| `--keep-host` | Don't auto-shutdown after query |
-| `--max-runtime <sec>` | Host lifetime bound (0=disable; default: 0 for `--http` serve mode, 600 for one-shot `-q`/`-f`/`-i`) |
-| `--fresh` | Delete existing project first |
-Managed headless sessions save once on normal shutdown by default. Mutations
-remain in the live Ghidra project until that shutdown; `save_database()` is an
-optional operator-requested checkpoint that may be invoked at any time from an
-interactive or headless SQL session. No mutation path calls it automatically.
-`--shutdown discard`, `discard_changes()`, and read-only mode discard pending
-changes. `--shutdown none` performs no save or discard action.
-
-### REPL commands
-
-| Command | Description |
-|---------|-------------|
-| `.tables` | List all tables and views |
-| `.schema <table>` | Show table schema |
-| `.info` | Show program metadata |
-| `.save` | Checkpoint pending changes |
-| `.discard` | Discard pending changes |
-| `.refresh` | Refresh data from Ghidra |
-| `.http` / `.http start` / `.http stop` | Control HTTP server |
-| `.help` | Show help |
-| `.quit` | Exit |
-
-## SQL Surface
-
-67 public tables and 78 views covering every aspect of a Ghidra program database.
-
-### Tables
-
-| Category | Tables |
-|----------|--------|
-| **Functions** | `funcs`, `function_params`, `function_locals`, `function_frames`, `function_chunks`, `function_metrics`, `stack_vars`, `register_vars`, `tail_calls` |
-| **Code** | `instructions`, `instruction_operands`, `blocks`, `cfg_edges`, `loops`, `switch_tables`, `dominators`, `post_dominators` |
-| **References** | `xrefs`, `string_refs`, `call_edges`, `function_calls`, `xref_index` |
-| **Symbols** | `names`, `imports`, `entries`, `strings`, `equates`, `constants` |
-| **Memory** | `segments`, `memory_blocks`, `bytes`, `byte_search` |
-| **Types** | `types`, `type_members`, `type_enums`, `type_enum_members`, `type_unions`, `type_aliases`, `signatures` |
-| **Decompiler** | `pseudocode`, `decomp_lvars`, `decomp_tokens`, `decomp_comments`, `pcode_ops`, `pcode_varnodes` |
-| **Comments** | `comments` |
-| **Data** | `data_items`, `relocations` |
-| **Search** | `text_index`, `search_index` |
-| **Program** | `program_options` (writable), `analysis_passes` (INSERT starts analysis), `transactions`, `project_properties`, `breakpoints` |
-| **Meta** | `sql_capabilities`, `parity_findings`, `perf_benchmarks`, `live_meta`, `binary` |
-
-### Selected Views
-
-| Category | Views |
-|----------|-------|
-| **Functions** | `functions`, `function_signatures`, `function_metrics_ranked`, `function_metrics_scored` |
-| **Call graph** | `callgraph_edges`, `callers`, `callees`, `function_call_stats` |
-| **References** | `string_hotspots`, `xref_paths` |
-| **Memory** | `memory_hexdump`, `memory_layout` |
-| **Types** | `types_v_structs`, `types_v_unions`, `types_v_enums`, `types_v_typedefs`, `type_layout` |
-| **Decompiler** | `decompiler_listing`, `ctree`, `ctree_v_calls`, `ctree_v_loops`, `ctree_v_ifs`, `ir_ops`, `ir_operands`, `ir_maturities`, `ir_v_*` |
-
-Use `.tables` in the REPL to see the full list, or `SELECT name FROM sqlite_master ORDER BY name`.
-
-### Analysis Control
-
-Ghidra's analyzer set is program data. `program_options` lists the program's real
-options (every category); the `option_scope = 'Analyzers'` rows are writable, typed
-by Ghidra, persisted by `save_database()` and reverted by `discard_changes()`.
-`analysis_passes` runs analysis as a background job, and `transactions` shows the
-undo history.
-
-```sql
--- analyzers that can be switched
-SELECT option_key, option_value FROM program_options
- WHERE option_scope = 'Analyzers' AND value_type = 'boolean' AND settable = 1;
-
--- turn off what does not apply to this target, then re-run analysis
-UPDATE program_options SET option_value = 'false'
- WHERE option_scope = 'Analyzers' AND option_key LIKE 'Objective-C%';
-INSERT INTO analysis_passes(mode) VALUES ('all');       -- returns at once
-SELECT state, elapsed_ms FROM analysis_passes ORDER BY pass_id DESC LIMIT 1;
-SELECT save_database();
-```
-
-A running job owns the program: until it finishes, other queries fail with
-`analysis_running` (`analysis_passes` stays readable for polling), and
-`DELETE FROM analysis_passes WHERE state = 'running'` cancels it. For a fresh
-import, choose the analyzers up front with `--analyzers-off` / `--analyzers-on`.
-
-### Write Operations
-
-Write-through mutations are supported:
-
-```sql
-UPDATE funcs SET name = 'new_name' WHERE addr = 0x401000;
-UPDATE comments SET comment = 'note' WHERE addr = 0x401000;
-DELETE FROM comments WHERE addr = 0x401000;
-UPDATE signatures SET prototype = 'int foo(int a, int b)' WHERE entry_point = 0x401000;
-UPDATE data_items SET data_type = 'int' WHERE addr = 0x402000;
-SELECT save_database();
-```
-
-For local-variable updates, query the canonical `local_id` first and reuse it verbatim:
-
-```sql
-SELECT local_id, role, name, type
-FROM decomp_lvars
-WHERE func_addr = 0x401000;
-
-UPDATE decomp_lvars
-SET name = 'result_value'
-WHERE func_addr = 0x401000 AND local_id = '...exact local_id from query...';
-
-UPDATE function_locals
-SET local_type = 'uint64_t'
-WHERE func_addr = 0x401000 AND local_id = '...exact local_id from query...';
-```
+---
 
 ## Architecture
 
+```text
+ghidrasql (REPL / HTTP / MCP / CLI)
+  ├── QueryEngine ──▶ SQLite virtual tables (via libxsql)
+  ├── StateStore  ──▶ optional sidecar state.sqlite (state_kv, collections)
+  └── LibGhidraSource ──▶ libghidra::client (protobuf HTTP) ──▶ LibGhidraHost (Ghidra JVM)
 ```
-ghidrasql
-  +-- LibGhidraSource --> libghidra HttpClient --> LibGhidraHost (protobuf RPC)
-  |                                                       |
-  +-- QueryEngine --> SQLite virtual tables (via libxsql)  |
-                                                    Ghidra JVM
-```
-
-## Request/response notes
-
-- `POST /query` accepts **raw SQL** in the request body, or a JSON object
-  `{"sql": "...", "continue_on_error": true, "include_sql": true}`. With
-  `Content-Type: application/json` the body must be valid JSON with a string
-  `sql` (a malformed or `sql`-less declared-JSON body returns `400`); a body sent
-  without that content type is treated as raw SQL.
-- `POST /cancel` cooperatively cancels the current SQL statement and forwards an
-  out-of-band cancellation request to the active LibGhidraHost RPC. Use
-  `curl -X POST -d '' .../cancel`: `-d ''` explicitly frames the zero-length
-  request body. A cancelled read can return accumulated rows with
-  `partial: true` and a `query cancelled` warning; a zero-row read or mutation
-  returns a normal JSON error. In both cases, the server remains reusable.
-- For a foreground one-shot `-q` query, Ctrl-C uses the same two-layer path:
-  it interrupts local SQLite work and sends an out-of-band cancellation request
-  when the query is blocked in LibGhidraHost.
-- `X-XSQL-Timeout: <milliseconds>` applies a per-statement deadline through the
-  same SQLite and LibGhidraHost cancellation path. If `query_timeout_ms` is also
-  set in `runtime_settings`, the stricter positive deadline wins. Timeout and
-  cancellation metadata are preserved in each statement result.
-- Exact equality on `call_edges.src_func_addr`, `call_edges.dst_func_addr`, or
-  `call_edges.call_site` is source-bounded. A call-site lookup first resolves
-  the containing function, then reads only that function's xrefs and retains
-  exact-site matches. SQLite drives `call_site IN (...)` as one such equality
-  lookup per right-hand value. `callgraph_edges` preserves these pushdowns, as
-  do exact `callers.func_addr` and `callees.func_addr` lookups. These resolved-function
-  views use the names already carried by each edge; they do not join the whole
-  `funcs` or `names` surfaces. Use `disasm_calls` when unresolved/raw targets
-  are required. Keep the equality visible to the query planner (do not hide it
-  behind a forced materialized CTE) when bounded work matters.
-- Exact equality on `string_refs.func_addr` similarly uses one function-scoped
-  reference read, one string-catalog read, and one function-identity read. It
-  does not materialize `xref_index` or join the whole function catalog.
-
-## Known Limitations
-
-- For decompiler-backed locals, treat `local_id` as an opaque canonical identifier from the source;
-  do not assume it will look like `local_8` or `param_1`.
-- Ghidra has no indexed whole-program scalar search. A value-only query such as
-  `SELECT * FROM constants WHERE value = 40000` therefore fails immediately instead of
-  materializing every instruction and data item. Add an exact `func_addr` predicate for
-  bounded lookup, for example
-  `SELECT * FROM constants WHERE func_addr = 0x401000 AND value = 40000`.
-
-### Embedding
-
-For the normal live-client case, `<ghidrasql/ghidrasql.hpp>` is enough:
-
-```cpp
-#include <ghidrasql/ghidrasql.hpp>
-
-auto engine = ghidrasql::create_libghidra_engine("http://127.0.0.1:18080");
-if (!engine) {
-    throw std::runtime_error("failed to connect libghidra source");
-}
-
-auto result = engine->query("SELECT name FROM funcs LIMIT 5");
-```
-
-`<ghidrasql/source.hpp>` is only needed for advanced custom-source embedding:
-
-```cpp
-#include <ghidrasql/ghidrasql.hpp>
-#include <ghidrasql/source.hpp>
-
-ghidrasql::SourceCallbacks cbs;
-cbs.read_functions = [&](std::vector<ghidrasql::model::FunctionRow>& out) {
-    out = get_functions();
-    return true;
-};
-auto source = ghidrasql::create_callback_live_source(std::move(cbs));
-ghidrasql::QueryEngine engine(source);
-auto result = engine.query("SELECT name FROM funcs LIMIT 5");
-```
-
-The public C++ surface is intentionally small:
-- `<ghidrasql/ghidrasql.hpp>` for normal engine usage
-- `<ghidrasql/source.hpp>` only when you are defining a custom source
-
-### CMake options
-
-| Option | Default | Description |
-|--------|---------|-------------|
-| `GHIDRASQL_WITH_LIBGHIDRA` | ON | Build with libghidra C++ client |
-| `GHIDRASQL_STATIC_MSVC_RUNTIME` | `ON` on MSVC | Use the static MSVC runtime so `ghidrasql.exe` does not depend on `MSVCP140.dll` / `VCRUNTIME140.dll` |
-| `GHIDRASQL_LIBGHIDRA_DIR` | (auto) | Path to a `libghidra/cpp/` source tree or a `libghidra` install prefix/package directory |
-
-On Windows with MSVC, `ghidrasql` defaults to the static runtime so the build
-stays consistent with protobuf across single-config and multi-config generators.
-Pass `-DGHIDRASQL_STATIC_MSVC_RUNTIME=OFF` or set
-`-DCMAKE_MSVC_RUNTIME_LIBRARY=...` explicitly if you want the DLL runtime
-instead.
 
 ## Troubleshooting
 
-- **"libghidra source unavailable"** -- rebuild with `GHIDRASQL_WITH_LIBGHIDRA=ON` (default)
-- **"failed to locate LibGhidraHeadlessServer.java"** -- `LibGhidraHost` is not installed; run `gradle installExtension` from `libghidra/ghidra-extension/`
-- **Stale lock files** -- if Ghidra didn't shut down cleanly, delete `*.lock` and `*.lock~` files from the project directory (kill any lingering `java.exe` first)
-- **Headless host never ready** -- check that port 18080 isn't in use by another process
-- **Port collision in headless+serve** -- the internal API port (18080) must differ from the ghidrasql HTTP port (default 8081); use `--port` to adjust
+- **"failed to locate LibGhidraHeadlessServer.java"** — run `gradle installExtension -PGHIDRA_INSTALL_DIR=...` in `libghidra/ghidra-extension/`.
+- **Stale project lock files** — stop any running Ghidra Java process, then delete `*.lock` and `*.lock~` in the project directory.
+- **Unbounded `constants` query fails fast** — Ghidra has no whole-program scalar index; include `WHERE func_addr = 0x...`.
+- **Decompiler `local_id` mismatch** — always `SELECT local_id FROM decomp_lvars WHERE func_addr = ...` first and reuse the returned opaque ID verbatim.
+- **High addresses (`>= 2^63`)** — SQLite integers are signed 64-bit; write kernel addresses as hex literals (`0xFFFFF800...`) and format with `hex(addr)`.
 
-## The xsql family
+## The xsql Family
 
-ghidrasql is part of a family of tools that expose different binary-analysis and
-debug-information platforms through the **same** SQL surface, all built on the
-shared [libxsql](https://github.com/0xeb/libxsql) virtual-table framework. A
-query you learn against one tool largely carries over to the others.
+ghidrasql is part of a family of tools exposing reverse-engineering and debug-info platforms through a shared SQL surface built on **[libxsql](https://github.com/0xeb/libxsql)**:
 
-**Reverse-engineering platforms**
-- **[idasql](https://github.com/allthingsida/idasql)** — IDA Pro databases as SQL.
-- **[bnsql](https://github.com/0xeb/bnsql)** — Binary Ninja databases as SQL.
-
-**Debug info & compiler data**
-- **[pdbsql](https://github.com/0xeb/pdbsql)** — Windows PDB symbol files as SQL.
-- **[dwarfsql](https://github.com/0xeb/dwarfsql)** — DWARF debug information as SQL.
-- **[clangsql](https://github.com/0xeb/clangsql)** — Clang AST as SQL.
-
-**Core**
-- **[libxsql](https://github.com/0xeb/libxsql)** — the C++ SQLite virtual-table
-  framework every tool above is built on.
+- **Reverse-engineering**: **[idasql](https://github.com/allthingsida/idasql)** (IDA Pro) · **[bnsql](https://github.com/0xeb/bnsql)** (Binary Ninja) · **ghidrasql** (Ghidra)
+- **Debug info & compilers**: **[pdbsql](https://github.com/0xeb/pdbsql)** (Windows PDB) · **[dwarfsql](https://github.com/0xeb/dwarfsql)** (DWARF) · **[clangsql](https://github.com/0xeb/clangsql)** (Clang AST)
+- **Core**: **[libxsql](https://github.com/0xeb/libxsql)** · **[libghidra](https://github.com/0xeb/libghidra)**
 
 ## Support
 
